@@ -4,13 +4,18 @@ use zeroize::Zeroizing;
 
 #[derive(Deserialize)]
 pub struct Login {
-    pub username: String,
-    pub password: String,
+    username: Option<String>,
+    password: Option<String>,
 }
 
 impl Login {
-    pub fn into_credentials(self) -> (String, Zeroizing<String>) {
-        (self.username, Zeroizing::new(self.password))
+    pub fn is_empty(&self) -> bool {
+        self.username.as_deref().is_none_or(str::is_empty)
+            && self.password.as_deref().is_none_or(str::is_empty)
+    }
+
+    pub fn into_credentials(self) -> Option<(String, Zeroizing<String>)> {
+        Some((self.username?, Zeroizing::new(self.password?)))
     }
 }
 
@@ -28,7 +33,7 @@ pub struct Refreshed {
 #[derive(Serialize)]
 pub struct Discovery<'a> {
     pub app: &'static str,
-    pub auths: &'a [&'static str],
+    pub auths: Vec<String>,
     pub version: Version<'a>,
     #[serde(flatten, skip_serializing_if = "Option::is_none")]
     pub node: Option<Node>,

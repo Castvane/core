@@ -10,7 +10,39 @@ Managed accounts use the existing `/api/login` and refresh flow. The token issue
 
 Rules contain a domain, resource types, resource glob and actions. Types and actions are case-insensitive. An empty domain means `$none`. Exact domain matches and the `*` wildcard are supported. Patterns are case-sensitive. API, filesystem and native stream paths treat `/` as a separator. Use `**` where nested paths are intended. An omitted effect allows access and explicit matching denials take precedence for managed identities. A single `any` action matches all actions for that resource. The default is deny. Bootstrap and managed administrators have full administrative access.
 
-A managed user can list and access jobs only within their allowed scopes. Delegated process editing requires configured FFmpeg input and output allowlists and the restricted argument set. Scoped jobs cannot use secret or environment placeholders, unresolved cross-job references or file cleanup rules. Direct file operations check storage-relative paths such as `/disk/live/part.ts`. Global configuration changes, bulk filesystem changes, viewer-token issuance, event streaming and policy administration remain administrator operations. Phase 3 maintains separate service credentials for internal storage and transport. External Auth0 identity federation and all reference forms of delegated IAM administration remain compatibility gaps.
+A managed user can list and access jobs only within their allowed scopes. Delegated process editing requires configured FFmpeg input and output allowlists and the restricted argument set. Scoped jobs cannot use secret or environment placeholders, unresolved cross-job references or file cleanup rules. Direct file operations check storage-relative paths such as `/disk/live/part.ts`. Global configuration changes, bulk filesystem changes, viewer-token issuance, event streaming and policy administration remain administrator operations. Phase 3 maintains separate service credentials for internal storage and transport. Some reference forms of delegated IAM administration remain compatibility gaps.
+
+### Auth0 federation
+
+Enable API authentication and provision a local bootstrap administrator before enabling Auth0. In Auth0, configure an RS256 custom API and use its identifier as the audience. The client application obtains the access token from Auth0 and exchanges it with `POST /api/login` using `Authorization: Bearer <provider-access-token>`. Core checks the configured issuer, audience, authorized client, subject, signature and expiration. It uses HTTPS to retrieve signing keys from the configured tenant's JWKS endpoint.
+
+Apply the following as a partial update to `PUT /api/v3/config`. Replace the example domain, audience, client ID and subjects. Create the `editor` identity with its intended policies before using its binding.
+
+```json
+{
+  "version": 3,
+  "api": {
+    "auth": {
+      "auth0": {
+        "enable": true,
+        "tenants": [{
+          "domain": "example.eu.auth0.com",
+          "audience": "https://api.example.net/",
+          "clientid": "public-application-id",
+          "users": ["auth0|bootstrap-subject"],
+          "bindings": {"auth0|editor-subject": "editor"}
+        }]
+      }
+    }
+  }
+}
+```
+
+The first `users` entry in the first tenant selects the bootstrap account, as in the pinned reference. The optional Castvane `bindings` map connects provider subjects to existing, active managed identities. Managed identities retain their Castvane permissions. Upgrade the serving nodes before enabling federation. Set the same tenant definitions on each cluster member that serves logins.
+
+`CORE_API_AUTH_AUTH0_ENABLE` and `CORE_API_AUTH_AUTH0_TENANTS` provide startup overrides. The tenant variable accepts comma-separated `auth0://clientid@domain?aud=…&user=…` entries or comma-separated standard-base64 JSON tenant objects. Use JSON for managed bindings, and URL-encode query values when using the URL form.
+
+Discovery lists configured login methods in `auths`. An exchange returns Core access and refresh JWTs with the same fields as local login. Both expire by the original Auth0 access token's deadline. Refreshes also respect that deadline. Account revocation or deactivation invalidates the session. Removing a binding or disabling federation blocks tokens minted through it. Keep the local administrator available to recover from provider outages. Verify a production tenant separately from the isolated HTTPS fixture.
 
 ## Zones and resource control
 

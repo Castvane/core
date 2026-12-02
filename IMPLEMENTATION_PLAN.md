@@ -48,7 +48,7 @@ The Rust media service integrates disk, memory and S3 mounts with HTTP delivery,
 
 ### 4 — Operations and IAM (local implementation, compatibility gaps open)
 
-The standalone operations layer uses SQLite for managed identities, policy assignments, zone declarations and durable audit events. Linux sampling, request budgets, bounded event streams and rustls certificate management operate locally. [Phase 4 status](docs/PHASE_4_STATUS.md) records automated checks, remaining v3 differences, and exit gates.
+The standalone operations layer uses SQLite for managed identities, policy assignments, zone declarations and durable audit events. Optional Auth0 sign-in maps verified provider subjects to existing Core accounts and issues revocable local sessions. Linux sampling, request budgets, bounded event streams and rustls certificate management operate locally. [Phase 4 status](docs/PHASE_4_STATUS.md) records automated checks, remaining v3 differences, and exit gates.
 
 ### 5 — Distributed control plane (implemented subset, exit criteria open)
 

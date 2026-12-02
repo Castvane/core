@@ -12,7 +12,7 @@ All JSON successes use `application/json`. Clients send `Authorization: Bearer <
 | --- | --- | --- | --- |
 | GET `/ping` | Public, no body | 200, bytes `pong`, `text/plain; charset=UTF-8` | Independent of auth and state |
 | GET `/api` | Public or optional bearer | 200 discovery document | 401 invalid or expired bearer, 403 wrong token purpose or disallowed network |
-| POST `/api/login` | JSON object with string `username`, `password` | 200 object with string `access_token` and `refresh_token` | 403 invalid credentials or malformed request, 429 rate limited with `Retry-After`. Auth0 exchange belongs to Phase 4 |
+| POST `/api/login` | Local JSON with string `username` and `password`, or an Auth0 access bearer when federation is enabled | 200 object with string `access_token` and `refresh_token` | 403 invalid credentials or malformed request, 429 rate limited with `Retry-After`, 503 if Auth0 keys are unavailable |
 | GET `/api/login/refresh` | Refresh bearer, no body | 200 object with string `access_token`, no refresh field | 401 invalid or expired bearer, 403 missing token or access token used as refresh |
 | GET `/api/v3/config` | Access bearer or explicitly permitted legacy bypass | 200 configuration envelope | 401 invalid or expired bearer, 403 absent credentials or policy failure |
 | PUT `/api/v3/config` | Same auth, writable API, partial JSON configuration with integer `version` 1, 2 or 3 | 200 JSON string `"OK"` | 400 invalid syntax, field type or schema version. 409 validation map. 405 in read-only mode |
@@ -23,7 +23,7 @@ General failures are objects with integer `code`, string `message` and a `detail
 
 ### Discovery and tokens
 
-The minimal response contains `app` (always `"datarhei-core"`), `auths` (array of strings), and `version.number` (application major formatted as `major.0.0`). `auths` includes `"localjwt"` when local credentials exist and is otherwise empty. The full response adds these fields.
+The minimal response contains `app` (always `"datarhei-core"`), `auths` (array of strings), and `version.number` (application major formatted as `major.0.0`). `auths` includes `"localjwt"` when local credentials exist and Auth0 tenant descriptors when federation is enabled. The full response adds these fields.
 
 | Field | Type and presence |
 | --- | --- |
@@ -60,7 +60,7 @@ GET returns `created_at`, `updated_at`, `loaded_at` RFC 3339 strings, a `config`
 | --- | --- |
 | Node | `version` integer, `id`, `name`, `address`, `created_at` strings, `update_check` boolean. ID and timestamps are generated. Update checks are deferred |
 | `log`, `db`, `host` | Log level string, topic string array and line count integer. DB directory string. Host names string array and auto-detection boolean |
-| `api` | `read_only` boolean. HTTP/HTTPS allow and block arrays of CIDR strings. Nested auth booleans `enable`, `disable_localhost`, username/password strings, JWT secret string, and Auth0 settings with tenant objects. HTTP and HTTPS policy and local JWT are active. Auth0 remains deferred |
+| `api` | `read_only` boolean. HTTP/HTTPS allow and block arrays of CIDR strings. Nested auth booleans `enable`, `disable_localhost`, username/password strings, JWT secret string, and Auth0 settings with tenant objects. HTTP and HTTPS policy, local JWT and optional Auth0 exchange are active |
 | `tls`, `compress` | TLS listener and certificate settings are active, including local ACME HTTP-01. Legacy response compression settings are retained without an equivalent configurable middleware |
 | `storage` | Disk, memory, cache, S3, CORS and MIME mapping settings are active. Provider coverage is recorded in the media status |
 | `rtmp`, `srt`, `ffmpeg`, `playout` | FFmpeg and FFprobe selection, RTMP/RTMPS, SRT, process settings and secrets are active. Live playout requires the reference FFmpeg extension and returns 501 for an enabled known input |
@@ -100,7 +100,7 @@ The process, media and operations rows are available with the limits recorded in
 | 3 | GET `/session`, `/session/active`, `/widget/process/{id}`. PUT `/session/token/{username}` | Session summaries including `collectors` query, media authorization tokens and player-facing data |
 | 3 | GET `/process/{id}/playout/{inputid}/{status,reopen,keyframe/*,errorframe/encode}`. POST/PUT playout `errorframe/*`. PUT playout `stream` | Playout proxy control and image/binary operations |
 | 3 | GET/HEAD media mounts `/{path}`, `/memfs/{path}`, configured S3 mounts. Optional write methods and configured HTTP-FLV mount | Byte ranges, MIME and cache headers. Optional `filename` query affects downloads. HLS playlists and segments, DASH manifests and segments, and `token` query for media session authorization |
-| 4 | GET `/iam/user[/{name}]`. POST `/iam/user`. PUT `/iam/user/{name}[/policy]`. DELETE `/iam/user/{name}` | Local identities and scoped policies. Auth0 is deferred |
+| 4 | GET `/iam/user[/{name}]`. POST `/iam/user`. PUT `/iam/user/{name}[/policy]`. DELETE `/iam/user/{name}` | Local identities and scoped policies. Configure Auth0 subject bindings through the v3 configuration API |
 | 4 | GET `/alias`, `/alias/rule`, `/zone[/{id}]`. POST/PUT aliases and zones. DELETE alias rule or zone | Routing/zone inventory and mutation |
 | 4 | GET `/log`, GET/POST `/metrics`, POST `/events`, `/events/log`, `/events/media/{type}`, `/events/process`. Unversioned optional GET `/metrics` | Logs, metrics schema/query with Prometheus integration, and bounded event subscriptions |
 | 5 | GET `/cluster`, `/cluster/{healthy,snapshot,deployments}`. GET and applicable mutations under `/cluster/{process,node,iam,alias,zone,fs,db,events}`. PUT `/cluster/{transfer/{id},leave,reallocation}` | Conditional cluster control plane and replicated entities. Separate cluster service `/v1/*` is evaluated in Phase 5 |

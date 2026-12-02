@@ -25,6 +25,7 @@ pub struct App {
     pub(crate) cluster: Option<Arc<crate::cluster::Cluster>>,
     worker: Option<(Store, tempfile::TempDir)>,
     pub(crate) auth: Authentication,
+    pub(crate) auth0: crate::auth0::Verifier,
     pub(crate) iam: crate::iam::Iam,
     pub(crate) ops: Arc<crate::ops::Operations>,
     pub(crate) certificates: Arc<crate::certificates::Certificates>,
@@ -260,6 +261,7 @@ impl App {
             iam: crate::iam::Iam(store.0.clone()),
             store,
             auth,
+            auth0: crate::auth0::Verifier::new()?,
             media,
             processes,
             environment,
@@ -471,6 +473,10 @@ pub(crate) fn validate(document: &Value, has_password: bool) -> Result<Settings,
     }
     if document["db"]["dir"].as_str().is_none_or(str::is_empty) {
         return Err("db.dir");
+    }
+    let auth0 = &settings.api.auth.auth0;
+    if auth0.enable && (!settings.api.auth.enable || !auth0.validate(&settings.api.auth.username)) {
+        return Err("api.auth.auth0");
     }
     let jwt = &settings.api.auth.jwt;
     if !(30..=86_400).contains(&jwt.access_ttl_sec)

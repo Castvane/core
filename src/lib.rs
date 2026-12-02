@@ -2,6 +2,7 @@
 
 mod api;
 mod auth;
+mod auth0;
 mod certificates;
 mod cluster;
 pub mod config;

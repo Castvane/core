@@ -13,6 +13,7 @@ use uuid::Uuid;
 use zeroize::Zeroizing;
 
 const ISSUER: &str = "datarhei-core";
+const FEDERATED_GENERATION: &str = "auth0:";
 #[cfg(test)]
 const ACCESS_TTL: i64 = 600;
 #[cfg(test)]
@@ -81,6 +82,20 @@ struct Claims {
     exi: i64,
     jti: String,
     generation: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    auth0: Option<crate::auth0::Session>,
+}
+
+pub(crate) struct AuthenticatedToken {
+    pub subject: String,
+    pub generation: String,
+    pub auth0: Option<crate::auth0::Session>,
+}
+
+#[derive(Debug)]
+pub(crate) enum IssueError {
+    Expired,
+    Signing,
 }
 
 pub enum TokenError {
@@ -165,7 +180,7 @@ impl Authentication {
         subject: &str,
         generation: &str,
         usefor: TokenUse,
-    ) -> Result<String, &'static str> {
+    ) -> Result<String, IssueError> {
         self.issue_with_ttl(
             subject,
             generation,
@@ -174,6 +189,7 @@ impl Authentication {
                 TokenUse::Access => ACCESS_TTL,
                 TokenUse::Refresh => REFRESH_TTL,
             },
+            None,
         )
     }
 
@@ -188,14 +204,17 @@ impl Authentication {
         generation: &str,
         usefor: TokenUse,
         ttl: i64,
-    ) -> Result<String, &'static str> {
-        self.issue_at(
-            subject,
-            generation,
-            usefor,
-            time::OffsetDateTime::now_utc().unix_timestamp(),
-            ttl,
-        )
+        auth0: Option<crate::auth0::Session>,
+    ) -> Result<String, IssueError> {
+        let now = time::OffsetDateTime::now_utc().unix_timestamp();
+        let ttl = auth0.as_ref().map_or(ttl, |session| {
+            ttl.min(session.expires_at.saturating_sub(now))
+        });
+        if ttl <= 0 {
+            return Err(IssueError::Expired);
+        }
+        self.issue_at(subject, generation, usefor, now, ttl, auth0)
+            .map_err(|_| IssueError::Signing)
     }
 
     fn issue_at(
@@ -205,6 +224,7 @@ impl Authentication {
         usefor: TokenUse,
         now: i64,
         ttl: i64,
+        auth0: Option<crate::auth0::Session>,
     ) -> Result<String, &'static str> {
         let claims = Claims {
             iss: ISSUER.into(),
@@ -214,7 +234,13 @@ impl Authentication {
             exp: now + ttl,
             exi: ttl,
             jti: Uuid::new_v4().to_string(),
-            generation: generation.into(),
+            // Older nodes reject these sessions during a rolling upgrade.
+            generation: if auth0.is_some() {
+                format!("{FEDERATED_GENERATION}{generation}")
+            } else {
+                generation.to_owned()
+            },
+            auth0,
         };
         let key = self.key.read().map_err(|_| "signing key unavailable")?;
         let key = EncodingKey::from_secret(&key).map_err(|_| "invalid signing key")?;
@@ -230,8 +256,8 @@ impl Authentication {
         generation: Option<&str>,
         purpose: TokenUse,
     ) -> Result<Identity, TokenError> {
-        let (token_subject, token_generation) = self.authenticate(token, purpose)?;
-        if token_subject != subject || generation != Some(token_generation.as_str()) {
+        let token = self.authenticate(token, purpose)?;
+        if token.subject != subject || generation != Some(token.generation.as_str()) {
             return Err(TokenError::Invalid);
         }
         Ok(Identity::Administrator)
@@ -241,7 +267,7 @@ impl Authentication {
         &self,
         token: &str,
         purpose: TokenUse,
-    ) -> Result<(String, String), TokenError> {
+    ) -> Result<AuthenticatedToken, TokenError> {
         if token.len() > 4096 {
             return Err(TokenError::Invalid);
         }
@@ -261,7 +287,22 @@ impl Authentication {
         if claims.usefor != purpose {
             return Err(TokenError::WrongUse);
         }
-        Ok((claims.sub, claims.generation))
+        let generation = match &claims.auth0 {
+            Some(_) => claims
+                .generation
+                .strip_prefix(FEDERATED_GENERATION)
+                .ok_or(TokenError::Invalid)?
+                .to_owned(),
+            None if claims.generation.starts_with(FEDERATED_GENERATION) => {
+                return Err(TokenError::Invalid);
+            }
+            None => claims.generation,
+        };
+        Ok(AuthenticatedToken {
+            subject: claims.sub,
+            generation,
+            auth0: claims.auth0,
+        })
     }
 }
 
@@ -294,7 +335,7 @@ mod tests {
             .await
             .unwrap();
         let expired = auth
-            .issue_at("admin", "current", TokenUse::Access, 1, ACCESS_TTL)
+            .issue_at("admin", "current", TokenUse::Access, 1, ACCESS_TTL, None)
             .unwrap();
         assert!(matches!(
             auth.validate(&expired, "admin", Some("current"), TokenUse::Access),

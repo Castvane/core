@@ -256,41 +256,10 @@ async fn identify(
     peer: Option<IpAddr>,
     purpose: TokenUse,
 ) -> Result<Identity, ApiError> {
-    let bearer = headers
-        .get_all(header::AUTHORIZATION)
-        .iter()
-        .filter_map(|header| header.to_str().ok()?.strip_prefix("Bearer "))
-        .find(|token| !token.is_empty());
-    if let Some(token) = bearer {
-        let (subject, generation) =
-            app.auth
-                .authenticate(token, purpose)
-                .map_err(|error| match error {
-                    TokenError::Invalid => invalid_token(),
-                    TokenError::WrongUse => ApiError::forbidden("invalid token"),
-                })?;
-        if subject == settings.api.auth.username {
-            return if record.generation.as_deref() == Some(generation.as_str()) {
-                Ok(Identity::Administrator)
-            } else {
-                Err(invalid_token())
-            };
-        }
-        let account = if let Some(cluster) = &app.cluster {
-            match cluster.identity(&subject).await? {
-                Some(identity) => {
-                    crate::iam::Principal::from_account(identity.account, identity.rules)?
-                }
-                None => None,
-            }
-        } else {
-            app.iam.principal(&subject).await?
-        }
-        .ok_or_else(invalid_token)?;
-        if account.generation != generation {
-            return Err(invalid_token());
-        }
-        return Ok(Identity::Managed(account));
+    if let Some(token) = bearer(headers) {
+        return bearer_identity(app, record, settings, token, purpose)
+            .await
+            .map(|(identity, _)| identity);
     }
     if purpose == TokenUse::Access {
         let loopback = peer.is_some_and(|ip| ip.is_loopback());
@@ -302,6 +271,71 @@ async fn identify(
         }
     }
     Ok(Identity::Anonymous)
+}
+
+fn bearer(headers: &HeaderMap) -> Option<&str> {
+    headers
+        .get_all(header::AUTHORIZATION)
+        .iter()
+        .filter_map(|header| header.to_str().ok()?.strip_prefix("Bearer "))
+        .find(|token| !token.is_empty())
+}
+
+async fn bearer_identity(
+    app: &App,
+    record: &Record,
+    settings: &Settings,
+    token: &str,
+    purpose: TokenUse,
+) -> Result<(Identity, Option<crate::auth0::Session>), ApiError> {
+    let token = app
+        .auth
+        .authenticate(token, purpose)
+        .map_err(|error| match error {
+            TokenError::Invalid => invalid_token(),
+            TokenError::WrongUse => ApiError::forbidden("invalid token"),
+        })?;
+    if token.auth0.as_ref().is_some_and(|session| {
+        !settings
+            .api
+            .auth
+            .auth0
+            .permits(&settings.api.auth.username, &token.subject, session)
+    }) {
+        return Err(invalid_token());
+    }
+    let identity = if token.subject == settings.api.auth.username {
+        if record.generation.as_deref() != Some(token.generation.as_str()) {
+            return Err(invalid_token());
+        }
+        Identity::Administrator
+    } else {
+        let account = managed_principal(app, &token.subject)
+            .await?
+            .ok_or_else(invalid_token)?;
+        if account.generation != token.generation {
+            return Err(invalid_token());
+        }
+        Identity::Managed(account)
+    };
+    Ok((identity, token.auth0))
+}
+
+async fn managed_principal(
+    app: &App,
+    username: &str,
+) -> Result<Option<crate::iam::Principal>, ApiError> {
+    if let Some(cluster) = &app.cluster {
+        match cluster.identity(username).await? {
+            Some(identity) => Ok(crate::iam::Principal::from_account(
+                identity.account,
+                identity.rules,
+            )?),
+            None => Ok(None),
+        }
+    } else {
+        Ok(app.iam.principal(username).await?)
+    }
 }
 
 fn invalid_token() -> ApiError {
@@ -490,11 +524,12 @@ async fn discovery(
     )
     .await?
     .permits(Permission::ReadDiscovery);
-    let auths: &[_] = if record.password_hash.is_some() {
-        &["localjwt"]
-    } else {
-        &[]
-    };
+    let local_login = record.password_hash.is_some();
+    let mut auths = Vec::new();
+    if local_login {
+        auths.push("localjwt".to_owned());
+    }
+    auths.extend(settings.api.auth.auth0.discovery());
     let node = if full {
         Some(dto::Node {
             id: settings.id,
@@ -554,7 +589,7 @@ async fn discovery(
             configuration: true,
             configuration_write: !settings.api.read_only,
             process_engine: true,
-            local_login: !auths.is_empty(),
+            local_login,
             media: true,
             clustering: app.cluster.is_some(),
             graphql: true,
@@ -578,18 +613,37 @@ async fn login(
     State(app): State<Arc<App>>,
     request: Request,
 ) -> Result<Json<dto::Tokens>, ApiError> {
-    use axum::RequestExt;
+    use axum::{RequestExt, body::HttpBody};
     let peer = peer(&request).ok_or_else(|| ApiError::forbidden("access denied"))?;
     let (record, settings) = read_settings(&app).await?;
     check_network(&settings, &request, Some(peer))?;
     if !app.auth.allow_attempt(peer) {
         return Err(ApiError::Throttled);
     }
+    let auth0_token = settings
+        .api
+        .auth
+        .auth0
+        .enable
+        .then(|| bearer(request.headers()).map(str::to_owned))
+        .flatten();
+    if let Some(token) = &auth0_token
+        && request.body().size_hint().exact() == Some(0)
+    {
+        return exchange_auth0(&app, &record, &settings, token).await;
+    }
     let Json(credentials): Json<dto::Login> = request
         .extract()
         .await
         .map_err(|_| ApiError::forbidden("access denied"))?;
-    let (username, password) = credentials.into_credentials();
+    if let Some(token) = &auth0_token
+        && credentials.is_empty()
+    {
+        return exchange_auth0(&app, &record, &settings, token).await;
+    }
+    let (username, password) = credentials
+        .into_credentials()
+        .ok_or_else(|| ApiError::forbidden("access denied"))?;
     let invalid = || ApiError::forbidden("invalid username or password");
     if username.len() > 128 || password.len() > 1024 {
         return Err(invalid());
@@ -620,20 +674,62 @@ async fn login(
     }
     let (_, generation) = account.ok_or_else(invalid)?;
     let generation = generation.as_str();
+    tokens(&app, &settings, &username, generation, None)
+}
+
+async fn exchange_auth0(
+    app: &App,
+    record: &Record,
+    settings: &Settings,
+    token: &str,
+) -> Result<Json<dto::Tokens>, ApiError> {
+    let invalid = || ApiError::forbidden("invalid token");
+    let (username, session) = app
+        .auth0
+        .exchange(&settings.api.auth.auth0, &settings.api.auth.username, token)
+        .await
+        .map_err(|error| match error {
+            crate::auth0::Error::Invalid => invalid(),
+            crate::auth0::Error::Unavailable => ApiError::Http(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "identity provider unavailable",
+            ),
+        })?;
+    let generation = if username == settings.api.auth.username {
+        record.generation.clone()
+    } else {
+        managed_principal(app, &username)
+            .await?
+            .map(|account| account.generation)
+    }
+    .ok_or_else(invalid)?;
+    tokens(app, settings, &username, &generation, Some(session))
+}
+
+fn tokens(
+    app: &App,
+    settings: &Settings,
+    username: &str,
+    generation: &str,
+    session: Option<crate::auth0::Session>,
+) -> Result<Json<dto::Tokens>, ApiError> {
+    let ttl = &settings.api.auth.jwt;
     Ok(Json(dto::Tokens {
         access_token: issue(
-            &app,
-            &username,
+            app,
+            username,
             generation,
             TokenUse::Access,
-            settings.api.auth.jwt.access_ttl_sec,
+            ttl.access_ttl_sec,
+            session.clone(),
         )?,
         refresh_token: issue(
-            &app,
-            &username,
+            app,
+            username,
             generation,
             TokenUse::Refresh,
-            settings.api.auth.jwt.refresh_ttl_sec,
+            ttl.refresh_ttl_sec,
+            session,
         )?,
     }))
 }
@@ -644,15 +740,9 @@ async fn refresh(
 ) -> Result<Json<dto::Refreshed>, ApiError> {
     let (record, settings) = read_settings(&app).await?;
     check_network(&settings, &request, peer(&request))?;
-    let identity = identify(
-        &app,
-        &record,
-        &settings,
-        request.headers(),
-        peer(&request),
-        TokenUse::Refresh,
-    )
-    .await?;
+    let token = bearer(request.headers()).ok_or_else(|| ApiError::forbidden("access denied"))?;
+    let (identity, session) =
+        bearer_identity(&app, &record, &settings, token, TokenUse::Refresh).await?;
     let (name, generation) = match &identity {
         Identity::Administrator => (
             settings.api.auth.username.as_str(),
@@ -668,6 +758,7 @@ async fn refresh(
             generation,
             TokenUse::Access,
             settings.api.auth.jwt.access_ttl_sec,
+            session,
         )?,
     }))
 }
@@ -678,10 +769,14 @@ fn issue(
     generation: &str,
     purpose: TokenUse,
     ttl: i64,
+    session: Option<crate::auth0::Session>,
 ) -> Result<String, ApiError> {
     app.auth
-        .issue_with_ttl(username, generation, purpose, ttl)
-        .map_err(|_| ApiError::Internal("token signing"))
+        .issue_with_ttl(username, generation, purpose, ttl, session)
+        .map_err(|error| match error {
+            crate::auth::IssueError::Expired => invalid_token(),
+            crate::auth::IssueError::Signing => ApiError::Internal("token signing"),
+        })
 }
 
 async fn get_config(State(app): State<Arc<App>>) -> Result<Response, ApiError> {

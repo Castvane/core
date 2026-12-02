@@ -33,7 +33,15 @@ pub async fn document() -> Json<Value> {
         "paths": {
             "/ping":{"get":{"summary":"Check liveness","responses":{"200":{"description":"Alive","content":{"text/plain":{"schema":{"const":"pong"}}}}}}},
             "/api":{"get":{"summary":"Discover node and available features","security":[{},{"bearer":[]}],"responses":{"200":{"description":"Discovery document","content":{"application/json":{"schema":{"$ref":"#/components/schemas/Discovery"}}}},"401":error(),"403":error()}}},
-            "/api/login":{"post":{"summary":"Authenticate a local identity","requestBody":{"required":true,"content":{"application/json":{"schema":{"type":"object","required":["username","password"],"properties":{"username":{"type":"string"},"password":{"type":"string","writeOnly":true}}}}}},"responses":{"200":tokens(true),"403":error(),"429":error()}}},
+            "/api/login":{"post":{
+                "summary":"Sign in or exchange an Auth0 access token",
+                "description":"Local sign-in requires username and password. When Auth0 is enabled, a mapped provider access token is exchanged for Core tokens using the Authorization header.",
+                "security":[{},{"auth0Bearer":[]}],
+                "requestBody":{"content":{"application/json":{"schema":{
+                    "type":"object","properties":{"username":{"type":"string"},"password":{"type":"string","writeOnly":true}}
+                }}}},
+                "responses":{"200":tokens(true),"403":error(),"429":error(),"503":error()}
+            }},
             "/api/login/refresh":{"get":{"summary":"Issue an access token using a refresh token","security":[{"bearer":[]}],"responses":{"200":tokens(false),"401":error(),"403":error()}}},
             "/api/v3/config":{
                 "get":{"summary":"Read effective configuration","security":[{"bearer":[]}],"responses":{"200":{"description":"Configuration and timestamps","content":{"application/json":{"schema":{"type":"object","required":["config","created_at","updated_at","loaded_at","overrides"]}}}},"401":error(),"403":error()}},
@@ -42,7 +50,10 @@ pub async fn document() -> Json<Value> {
             "/api/v3/config/reload":{"get":{"summary":"Reload configuration","security":[{"bearer":[]}],"responses":{"200":ok(),"401":error(),"403":error(),"404":error()}}}
         },
         "components":{
-            "securitySchemes":{"bearer":{"type":"http","scheme":"bearer","bearerFormat":"JWT"}},
+             "securitySchemes":{
+                "bearer":{"type":"http","scheme":"bearer","bearerFormat":"JWT"},
+                "auth0Bearer":{"type":"http","scheme":"bearer","bearerFormat":"JWT","description":"An Auth0 access token for exchange at POST /api/login."}
+            },
             "schemas":{"Error":{"type":"object","required":["code","message","details"],"properties":{"code":{"type":"integer"},"message":{"type":"string"},"details":{"type":"array","items":{"type":"string"}}}}}
         }
     });

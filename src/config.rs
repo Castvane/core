@@ -48,6 +48,8 @@ pub struct AuthSettings {
     pub disable_localhost: bool,
     pub username: String,
     pub jwt: JwtSettings,
+    #[serde(default)]
+    pub(crate) auth0: crate::auth0::Settings,
 }
 
 #[derive(Deserialize)]
@@ -78,15 +80,6 @@ struct StorageCredentials {
     enable: bool,
     username: String,
     password: String,
-}
-
-#[derive(Default, Deserialize, Serialize)]
-#[serde(default)]
-struct AuthTenant {
-    domain: String,
-    audience: String,
-    clientid: String,
-    users: Option<Vec<String>>,
 }
 
 pub struct Environment {
@@ -146,6 +139,13 @@ impl Environment {
             .transpose()?
             .is_some_and(|flag| !flag);
         let mut overrides = BTreeMap::new();
+        if let Some(tenants) = get("CORE_API_AUTH_AUTH0_TENANTS") {
+            overrides.insert(
+                "api.auth.auth0.tenants",
+                serde_json::to_value(crate::auth0::parse_environment(&tenants)?)
+                    .map_err(|_| "invalid CORE_API_AUTH_AUTH0_TENANTS")?,
+            );
+        }
         for (path, keys) in [
             ("id", &["CORE_ID"][..]),
             ("name", &["CORE_NAME"][..]),
@@ -614,7 +614,7 @@ fn merge_fields(
             *target = serde_json::to_value(entries).map_err(|_| InvalidField)?;
         }
         (Value::Array(_), value @ Value::Array(_)) if field == "tenants" => {
-            let entries: Vec<AuthTenant> =
+            let entries: Vec<crate::auth0::Tenant> =
                 serde_json::from_value(value).map_err(|_| InvalidField)?;
             *target = serde_json::to_value(entries).map_err(|_| InvalidField)?;
         }

@@ -484,8 +484,16 @@ fn managed_route(
                 && identity.allows(&domain, "process", &resource, action)
         }
         ("process", _) => identity.allows(&domain, "process", &resource, action),
-        ("iam", "user") if !write => true,
-        ("iam", _) if !write => true,
+        // Collection and write handlers enforce the account and policy scopes.
+        ("iam", "user") => matches!(*method, Method::GET | Method::HEAD | Method::POST),
+        ("iam", _) if rest.starts_with("user/") => match rest["user/".len()..].split_once('/') {
+            None => matches!(
+                *method,
+                Method::GET | Method::HEAD | Method::PUT | Method::DELETE
+            ),
+            Some((_, "policy")) => *method == Method::PUT,
+            Some(_) => false,
+        },
         ("zone", "") if !write => true,
         ("zone", _) if !write => {
             &*resource == crate::zone::DEFAULT
@@ -502,7 +510,10 @@ fn managed_route(
             "metrics" | "log" | "alias" | "rtmp" | "srt" | "session" | "config" | "metadata"
             | "skills",
             _,
-        ) if !write => identity.allows(&domain, "api", &format!("/api/v3/{path}"), action),
+        ) if !write => {
+            let api_domain = media::query_uri(uri, "apidomain").unwrap_or(domain);
+            identity.allows(&api_domain, "api", &format!("/api/v3/{path}"), action)
+        }
         _ => false,
     }
 }

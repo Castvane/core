@@ -807,7 +807,21 @@ async fn legacy_operations_filters_and_process_progress() {
     let rows = metric["metrics"].as_array().unwrap();
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0]["labels"], json!({"state":"running"}));
-    assert_eq!(rows[0]["values"][0]["value"], 1.0);
+    let points = rows[0]["values"].as_array().unwrap();
+    assert_eq!(points.len(), 1);
+    let sample = points[0].as_array().unwrap();
+    assert_eq!(sample.len(), 2);
+    assert!(sample[0].as_i64().unwrap() > 0);
+    assert_eq!(sample[1], 1.0);
+    let graph = node.call("POST", "/api/graph/query", None, Some(json!({
+        "query": r#"{ metrics(query:{metrics:[{name:"restream_state",labels:{state:"running"}}]}) { metrics { name values } } }"#
+    })), 200).await;
+    let sample = graph["data"]["metrics"]["metrics"][0]["values"][0]
+        .as_array()
+        .unwrap_or_else(|| panic!("unexpected GraphQL metric response: {graph}"));
+    assert_eq!(sample.len(), 2);
+    assert!(sample[0].as_i64().unwrap() > 0);
+    assert_eq!(sample[1], 1.0);
     drop((logs, events));
     node.app.close().await;
 }
@@ -848,6 +862,240 @@ async fn revoking_an_administrator_closes_their_live_event_stream() {
             .await
             .unwrap()
             .is_none()
+    );
+    node.app.close().await;
+}
+
+#[tokio::test]
+async fn delegated_identity_management_checks_previous_and_proposed_grants() {
+    let dir = TempDir::new().unwrap();
+    let node = Node::open(&dir, &[("CORE_API_AUTH_PASSWORD", ROOT)]).await;
+    let (root, _) = node.login("admin", ROOT).await;
+    let iam = "/api/v3/iam/user";
+    let literal =
+        json!({"domain":"tenant","types":["process"],"resource":"visible","actions":["read"]});
+    let policy = json!([
+        {"domain":"tenant","types":["iam"],"resource":"staff-*","actions":["read","write"]},
+        {"domain":"tenant","types":["process"],"resource":"*","actions":["read"]},
+        {"domain":"tenant","types":["process"],"resource":"private","actions":["read"],"effect":"deny"},
+        {"domain":"tenant","types":["iam"],"resource":"external-reader","actions":["read"]},
+        {"domain":"operations","types":["api"],"resource":"/api/v3/config","actions":["read"]}
+    ]);
+    for (name, admin, rules) in [
+        ("delegate", false, policy),
+        ("staff-admin", true, json!([])),
+        (
+            "staff-other",
+            false,
+            json!([{"domain":"another","types":["process"],"resource":"visible","actions":["read"]}]),
+        ),
+        ("external-reader", false, json!([literal.clone()])),
+    ] {
+        node.call(
+            "POST",
+            iam,
+            Some(&root),
+            Some(json!({
+                "name":name,"alias":"Private identity details","superuser":admin,
+                "auth":{"api":{"userpass":PASSWORD}},"policies":rules,
+            })),
+            200,
+        )
+        .await;
+    }
+    let (token, _) = node.login("delegate", PASSWORD).await;
+    let token = Some(token.as_str());
+    node.call(
+        "GET",
+        "/api/v3/config?domain=tenant&apidomain=operations",
+        token,
+        None,
+        200,
+    )
+    .await;
+    node.call(
+        "GET",
+        "/api/v3/config?domain=operations&apidomain=tenant",
+        token,
+        None,
+        403,
+    )
+    .await;
+    node.call(
+        "GET",
+        &format!("{iam}?domain=tenant&domain=another"),
+        token,
+        None,
+        400,
+    )
+    .await;
+    let readonly = node
+        .call(
+            "GET",
+            &format!("{iam}/external-reader?domain=tenant"),
+            token,
+            None,
+            200,
+        )
+        .await;
+    assert_eq!(readonly["alias"], "");
+    assert_eq!(readonly["policies"], json!([literal.clone()]));
+    let cross_scope = node
+        .call(
+            "GET",
+            &format!("{iam}/staff-other?domain=tenant"),
+            token,
+            None,
+            200,
+        )
+        .await;
+    assert_eq!(cross_scope["policies"], json!([]));
+
+    for path in [
+        format!("{iam}/staff-admin?domain=tenant"),
+        format!("{iam}/staff-other?domain=tenant"),
+        format!("{iam}/external-reader?domain=tenant"),
+    ] {
+        node.call(
+            "PUT",
+            &path,
+            token,
+            Some(json!({
+                "superuser":false,"auth":{"api":{"userpass":NEW_PASSWORD}},"policies":[]
+            })),
+            403,
+        )
+        .await;
+        node.call("DELETE", &path, token, None, 403).await;
+    }
+    node.call(
+        "PUT",
+        &format!("{iam}/staff-other/policy?domain=tenant"),
+        token,
+        Some(json!([])),
+        403,
+    )
+    .await;
+    node.call(
+        "POST",
+        &format!("{iam}?domain=tenant"),
+        token,
+        Some(json!({
+            "name":"staff-elevated","superuser":true,"auth":{"api":{"userpass":PASSWORD}}
+        })),
+        403,
+    )
+    .await;
+
+    let created = node
+        .call(
+            "POST",
+            &format!("{iam}?domain=tenant"),
+            token,
+            Some(json!({
+                "name":"staff-new","auth":{"api":{"userpass":PASSWORD}},"policies":[literal.clone()]
+            })),
+            200,
+        )
+        .await;
+    assert_eq!(created["name"], "staff-new");
+    assert_eq!(created["auth"]["api"]["userpass"], "");
+    node.call(
+        "GET",
+        &format!("{iam}/staff-new?domain=another"),
+        token,
+        None,
+        403,
+    )
+    .await;
+    let listed = node
+        .call("GET", &format!("{iam}?domain=tenant"), token, None, 200)
+        .await;
+    assert!(
+        listed
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|entry| entry["name"] == "staff-new")
+    );
+    assert!(
+        !listed
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|entry| entry["name"] == "admin")
+    );
+
+    for (field, invalid) in [
+        ("resource", json!("private")),
+        ("resource", json!("vis*")),
+        ("actions", json!(["any"])),
+        ("domain", json!("another")),
+    ] {
+        let mut elevated = literal.clone();
+        elevated[field] = invalid;
+        node.call(
+            "PUT",
+            &format!("{iam}/staff-new/policy?domain=tenant"),
+            token,
+            Some(json!([elevated])),
+            403,
+        )
+        .await;
+    }
+    node.call(
+        "PUT",
+        &format!("{iam}/staff-new?domain=tenant"),
+        token,
+        Some(json!({"name":"outside"})),
+        403,
+    )
+    .await;
+    let renamed = node
+        .call(
+            "PUT",
+            &format!("{iam}/staff-new?domain=tenant"),
+            token,
+            Some(json!({"name":"staff-renamed","alias":"Renamed"})),
+            200,
+        )
+        .await;
+    assert_eq!(renamed["policies"], json!([literal]));
+    node.call(
+        "GET",
+        &format!("{iam}/staff-new?domain=tenant"),
+        token,
+        None,
+        404,
+    )
+    .await;
+    node.call(
+        "PUT",
+        &format!("{iam}/staff-renamed/policy?domain=tenant"),
+        token,
+        Some(json!([])),
+        200,
+    )
+    .await;
+    assert_eq!(
+        node.call(
+            "DELETE",
+            &format!("{iam}/staff-renamed?domain=tenant"),
+            token,
+            None,
+            200
+        )
+        .await,
+        "OK"
+    );
+    let docs = node
+        .call("GET", "/api/swagger/doc.json", Some(&root), None, 200)
+        .await;
+    let route = &docs["paths"]["/api/v3/iam/user/{name}/policy"]["put"];
+    assert_eq!(route["parameters"][1]["name"], "domain");
+    assert_eq!(
+        route["responses"]["200"]["content"]["application/json"]["schema"]["$ref"],
+        "#/components/schemas/IdentityPolicies"
     );
     node.app.close().await;
 }

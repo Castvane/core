@@ -452,19 +452,6 @@ async fn resolve(
             .map_err(api_error)?;
             rename(&mut result, "timerange_sec", "timerange_seconds");
             rename(&mut result, "interval_sec", "interval_seconds");
-            if let Some(series) = result["metrics"].as_array_mut() {
-                for metric in series {
-                    if let Some(points) = metric["values"].as_array_mut() {
-                        for point in points {
-                            let timestamp = point["ts"]
-                                .as_str()
-                                .and_then(|ts| OffsetDateTime::parse(ts, &Rfc3339).ok())
-                                .map(|ts| ts.unix_timestamp());
-                            *point = json!([timestamp, point["value"]]);
-                        }
-                    }
-                }
-            }
             Ok(result)
         }
         _ => Err(Error::new("unknown GraphQL field")),

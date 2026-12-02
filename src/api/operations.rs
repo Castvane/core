@@ -253,58 +253,56 @@ pub(super) async fn metrics_query(app: &App, query: Query) -> Reply {
                 })
         })
     };
-    let values = app
-        .ops
-        .measure(|measurements| {
-            let last = measurements.back().map_or(0, |sample| sample.ts);
-            let mut result = Vec::new();
-            let series = METRICS.iter().map(|&(name, _)| (name, None)).chain(
-                PROCESS_STATES
-                    .iter()
-                    .enumerate()
-                    .map(|(index, state)| ("restream_state", Some((index, state.wire())))),
-            );
-            for (name, state) in series {
-                if !matches(name, state.map(|(_, state)| state)) {
+    let points_for = |measurements: &std::collections::VecDeque<crate::ops::Metrics>| {
+        let last = measurements.back().map_or(0, |sample| sample.ts);
+        let mut result = Vec::new();
+        let series = METRICS.iter().map(|&(name, _)| (name, None)).chain(
+            PROCESS_STATES
+                .iter()
+                .enumerate()
+                .map(|(index, state)| ("restream_state", Some((index, state.wire())))),
+        );
+        for (name, state) in series {
+            if !matches(name, state.map(|(_, state)| state)) {
+                continue;
+            }
+            let mut points = Vec::new();
+            let mut earliest = last;
+            for sample in measurements.iter().rev() {
+                if sample.ts < last.saturating_sub(range as i64) {
+                    break;
+                }
+                if sample.ts > earliest {
                     continue;
                 }
-                let mut points = Vec::new();
-                let mut earliest = last;
-                for sample in measurements.iter().rev() {
-                    if sample.ts < last.saturating_sub(range as i64) {
-                        break;
-                    }
-                    if sample.ts > earliest {
-                        continue;
-                    }
-                    let value = match state {
-                        Some((index, _)) => Some(f64::from(sample.process_states[index])),
-                        None => sample.values.get(name).copied(),
-                    };
-                    if let Some(value) = value {
-                        let ts = time::OffsetDateTime::from_unix_timestamp(sample.ts)
-                            .ok()
-                            .and_then(|timestamp| {
-                                timestamp
-                                    .format(&time::format_description::well_known::Rfc3339)
-                                    .ok()
-                            });
-                        points.push(json!({"ts":ts,"value":value}));
-                        earliest = sample
-                            .ts
-                            .saturating_sub(interval.min(i64::MAX as u64) as i64);
-                    }
-                }
-                if !points.is_empty() {
-                    points.reverse();
-                    let labels =
-                        state.map_or_else(|| json!({}), |(_, state)| json!({"state":state}));
-                    result.push(json!({"name":name,"labels":labels,"values":points}));
+                let value = match state {
+                    Some((index, _)) => Some(f64::from(sample.process_states[index])),
+                    None => sample.values.get(name).copied(),
+                };
+                if let Some(value) = value {
+                    let rounded = (value * 1000.0).round_ties_even() / 1000.0;
+                    points.push(json!([sample.ts, rounded]));
+                    earliest = sample
+                        .ts
+                        .saturating_sub(interval.min(i64::MAX as u64) as i64);
                 }
             }
-            result
-        })
-        .unwrap_or_default();
+            if !points.is_empty() {
+                points.reverse();
+                let labels = state.map_or_else(|| json!({}), |(_, state)| json!({"state":state}));
+                result.push(json!({"name":name,"labels":labels,"values":points}));
+            }
+        }
+        result
+    };
+    let values = if matchers.is_empty() {
+        Vec::new()
+    } else if query.timerange_sec == 0 {
+        let sample = app.ops.current_metrics(&app.processes, &app.media).await;
+        points_for(&[sample].into())
+    } else {
+        app.ops.measure(points_for).unwrap_or_default()
+    };
     Ok(Json(
         json!({"timerange_sec":app.ops.range,"interval_sec":app.ops.interval.as_secs(),"metrics":values}),
     ))

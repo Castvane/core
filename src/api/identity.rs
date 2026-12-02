@@ -2,8 +2,8 @@ use std::sync::Arc;
 
 use axum::{
     Extension, Json, Router,
-    extract::{Path, State, rejection::JsonRejection},
-    http::StatusCode,
+    extract::{FromRequestParts, Path, Query, State, rejection::JsonRejection},
+    http::{StatusCode, request::Parts},
     routing::{get, put},
 };
 use serde::Deserialize;
@@ -15,7 +15,7 @@ use super::{ApiError, read_settings};
 use crate::{
     App,
     auth::{Identity, hash_password},
-    iam::{Account, Iam, Rule, valid_name},
+    iam::{Account, Effect, Iam, Rule, valid_name},
     state::validate_password,
 };
 
@@ -28,6 +28,26 @@ pub fn routes() -> Router<Arc<App>> {
         .route("/iam/user/{name}/policy", put(policies))
         .route("/iam/user/{name}/revoke", put(revoke))
         .route("/iam/signing-key/rotate", put(rotate))
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default)]
+struct Scope {
+    domain: String,
+}
+
+impl<S: Send + Sync> FromRequestParts<S> for Scope {
+    type Rejection = ApiError;
+
+    async fn from_request_parts(parts: &mut Parts, state: &S) -> Result<Self, ApiError> {
+        let Query(scope) = Query::<Self>::from_request_parts(parts, state)
+            .await
+            .map_err(|_| ApiError::bad_request("invalid IAM domain query"))?;
+        if scope.domain.len() > 128 || scope.domain.chars().any(char::is_control) {
+            return Err(ApiError::bad_request("invalid IAM domain query"));
+        }
+        Ok(scope)
+    }
 }
 
 #[derive(Default, Deserialize)]
@@ -76,27 +96,26 @@ pub(super) fn scrubbed(
     })
 }
 
-async fn list(State(app): State<Arc<App>>, Extension(actor): Extension<Identity>) -> Reply {
+async fn list(
+    State(app): State<Arc<App>>,
+    Extension(actor): Extension<Identity>,
+    scope: Scope,
+) -> Reply {
     let (record, settings) = read_settings(&app).await?;
     let mut entries = Vec::new();
     if record.password_hash.is_some()
-        && actor.allows("$none", "iam", &settings.api.auth.username, "read")
+        && actor.allows(&scope.domain, "iam", &settings.api.auth.username, "read")
     {
         entries.push(scrubbed(
             &settings.api.auth.username,
             None,
             Vec::new(),
-            true,
+            actor.administrator(),
         ));
     }
     for account in app.iam.all().await? {
-        if actor.allows("$none", "iam", &account.name, "read") {
-            entries.push(scrubbed(
-                &account.name,
-                Some(&account),
-                app.iam.rules(&account.name).await?,
-                false,
-            ));
+        if actor.allows(&scope.domain, "iam", &account.name, "read") {
+            entries.push(user_view(&app, &actor, &scope, &account).await?);
         }
     }
     if actor.administrator() {
@@ -109,24 +128,91 @@ async fn get_user(
     State(app): State<Arc<App>>,
     Extension(actor): Extension<Identity>,
     Path(name): Path<String>,
+    scope: Scope,
 ) -> Reply {
-    if !actor.allows("$none", "iam", &name, "read") {
+    if !actor.allows(&scope.domain, "iam", &name, "read") {
         return Err(ApiError::forbidden("access denied"));
     }
     let (record, settings) = read_settings(&app).await?;
     if name == settings.api.auth.username && record.password_hash.is_some() {
-        return Ok(Json(scrubbed(&name, None, Vec::new(), true)));
+        return Ok(Json(scrubbed(
+            &name,
+            None,
+            Vec::new(),
+            actor.administrator(),
+        )));
     }
     if name == "$anon" && actor.administrator() {
         return Ok(Json(scrubbed(&name, None, Vec::new(), false)));
     }
     let account = app.iam.get(&name).await?.ok_or_else(ApiError::not_found)?;
-    Ok(Json(scrubbed(
-        &name,
-        Some(&account),
-        app.iam.rules(&name).await?,
+    Ok(Json(user_view(&app, &actor, &scope, &account).await?))
+}
+
+async fn user_view(
+    app: &App,
+    actor: &Identity,
+    scope: &Scope,
+    account: &Account,
+) -> Result<Value, ApiError> {
+    let rules = app
+        .iam
+        .rules(&account.name)
+        .await?
+        .into_iter()
+        .filter(|rule| {
+            actor.administrator()
+                || rule.domain != "*" && actor.allows(&rule.domain, "iam", &account.name, "read")
+        })
+        .collect();
+    let details = actor.name() == Some(account.name.as_str())
+        || actor.allows(&scope.domain, "iam", &account.name, "write");
+    Ok(scrubbed(
+        &account.name,
+        details.then_some(account),
+        rules,
         false,
-    )))
+    ))
+}
+
+fn require_write(actor: &Identity, scope: &Scope, name: &str) -> Result<(), ApiError> {
+    if actor.allows(&scope.domain, "iam", name, "write") {
+        Ok(())
+    } else {
+        Err(ApiError::forbidden("access denied"))
+    }
+}
+
+fn check_delegation(
+    actor: &Identity,
+    name: &str,
+    administrator: bool,
+    rules: &[Rule],
+) -> Result<(), ApiError> {
+    if actor.administrator() {
+        return Ok(());
+    }
+    // A delegate who can reset credentials can act as this identity. Check
+    // both previous and proposed grants, including rules on other domains.
+    if administrator
+        || rules.iter().any(|rule| {
+            rule.domain == "*"
+                || !actor.allows(&rule.domain, "iam", name, "write")
+                || (rule.effect == Effect::Allow
+                    && (rule.resource.contains(['*', '?', '[', ']'])
+                        || rule.actions.iter().any(|action| action == "any")
+                        || !rule.types.iter().all(|kind| {
+                            rule.actions.iter().all(|action| {
+                                actor.allows(&rule.domain, kind, &rule.resource, action)
+                            })
+                        })))
+        })
+    {
+        return Err(ApiError::forbidden(
+            "identity or policy exceeds delegated permissions",
+        ));
+    }
+    Ok(())
 }
 
 fn require_admin(actor: &Identity) -> Result<(), ApiError> {
@@ -150,32 +236,38 @@ fn check_rules(rules: &mut [Rule]) -> Result<(), ApiError> {
 async fn add(
     State(app): State<Arc<App>>,
     Extension(actor): Extension<Identity>,
+    scope: Scope,
     input: Result<Json<Change>, JsonRejection>,
 ) -> Reply {
-    change(&app, &actor, None, parse(input)?).await
+    change(&app, &actor, &scope, None, parse(input)?).await
 }
 
 async fn update(
     State(app): State<Arc<App>>,
     Extension(actor): Extension<Identity>,
     Path(name): Path<String>,
+    scope: Scope,
     input: Result<Json<Change>, JsonRejection>,
 ) -> Reply {
-    change(&app, &actor, Some(name), parse(input)?).await
+    change(&app, &actor, &scope, Some(name), parse(input)?).await
 }
 
 async fn change(
     app: &App,
     actor: &Identity,
+    scope: &Scope,
     previous: Option<String>,
     mut change: Change,
 ) -> Reply {
-    require_admin(actor)?;
     let name = change
         .name
         .take()
         .or_else(|| previous.clone())
         .unwrap_or_default();
+    require_write(actor, scope, &name)?;
+    if let Some(previous) = &previous {
+        require_write(actor, scope, previous)?;
+    }
     let settings = read_settings(app).await?.1;
     if !valid_name(&name) {
         return Err(ApiError::bad_request("invalid identity name"));
@@ -210,14 +302,16 @@ async fn change(
     } else {
         None
     };
-    let mut rules = if let Some(rules) = change.policies {
+    let old_rules = if let Some(previous) = &old {
+        let rules = app.iam.rules(&previous.name).await?;
+        check_delegation(actor, &previous.name, previous.administrator, &rules)?;
         rules
-    } else if let Some(previous) = previous.as_ref() {
-        app.iam.rules(previous).await?
     } else {
         Vec::new()
     };
+    let mut rules = change.policies.unwrap_or(old_rules);
     check_rules(&mut rules)?;
+    check_delegation(actor, &name, change.superuser == Some(true), &rules)?;
     let previous_generation = old.as_ref().map(|row| row.generation.clone());
     let invalidate = !password.is_empty()
         || previous.as_ref().is_none_or(|previous| previous != &name)
@@ -316,12 +410,22 @@ async fn remove(
     State(app): State<Arc<App>>,
     Extension(actor): Extension<Identity>,
     Path(name): Path<String>,
+    scope: Scope,
 ) -> Reply {
-    require_admin(&actor)?;
+    require_write(&actor, &scope, &name)?;
     if name == read_settings(&app).await?.1.api.auth.username {
         return Err(ApiError::forbidden(
             "bootstrap administrator cannot be removed",
         ));
+    }
+    if !actor.administrator() {
+        let account = app.iam.get(&name).await?.ok_or_else(ApiError::not_found)?;
+        check_delegation(
+            &actor,
+            &name,
+            account.administrator,
+            &app.iam.rules(&name).await?,
+        )?;
     }
     let mut tx = app.store.write().await?;
     ensure_administrator(&mut tx, &name).await?;
@@ -371,20 +475,23 @@ async fn policies(
     State(app): State<Arc<App>>,
     Extension(actor): Extension<Identity>,
     Path(name): Path<String>,
+    scope: Scope,
     input: Result<Json<Vec<Rule>>, JsonRejection>,
 ) -> Reply {
-    require_admin(&actor)?;
+    require_write(&actor, &scope, &name)?;
     let mut rules = parse(input)?;
     check_rules(&mut rules)?;
-    let mut tx = app.store.write().await?;
-    let exists: bool =
-        sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM iam_identity WHERE name = ?)")
-            .bind(&name)
-            .fetch_one(&mut *tx)
-            .await?;
-    if !exists {
-        return Err(ApiError::not_found());
+    let account = app.iam.get(&name).await?.ok_or_else(ApiError::not_found)?;
+    if !actor.administrator() {
+        check_delegation(
+            &actor,
+            &name,
+            account.administrator,
+            &app.iam.rules(&name).await?,
+        )?;
+        check_delegation(&actor, &name, account.administrator, &rules)?;
     }
+    let mut tx = app.store.write().await?;
     Iam::replace_rules(&mut tx, &name, &rules).await?;
     audit(&mut tx, &actor, "policy", &name).await?;
     tx.commit().await?;

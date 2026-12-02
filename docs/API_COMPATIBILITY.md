@@ -6,7 +6,7 @@ The behavioral reference is the Go `vod` commit [452e9429](https://github.com/Ki
 
 ## Discovery, authentication and configuration
 
-All JSON successes use `application/json`. Clients send `Authorization: Bearer <JWT>` with the access token unless the row says otherwise. They send `Content-Type: application/json` on JSON writes. The discovery, login, refresh and configuration routes listed here use no query parameters. The reference can use `apidomain` for some delegated IAM policies. Castvane applies local account policies and route-level resource scopes. Neither query-string session tokens nor Basic authentication authorize management API calls.
+All JSON successes use `application/json`. Clients send `Authorization: Bearer <JWT>` with the access token unless the row says otherwise. They send `Content-Type: application/json` on JSON writes. Discovery, login and refresh use no query parameters. Castvane honors `apidomain` on delegated management reads that check an API policy. IAM account routes use `domain` for account-level policy checks. Neither query-string session tokens nor Basic authentication authorize management API calls.
 
 | Method and path | Request and authorization | Success | Error and availability |
 | --- | --- | --- | --- |
@@ -100,9 +100,9 @@ The process, media and operations rows are available with the limits recorded in
 | 3 | GET `/session`, `/session/active`, `/widget/process/{id}`. PUT `/session/token/{username}` | Session summaries including `collectors` query, media authorization tokens and player-facing data |
 | 3 | GET `/process/{id}/playout/{inputid}/{status,reopen,keyframe/*,errorframe/encode}`. POST/PUT playout `errorframe/*`. PUT playout `stream` | Playout proxy control and image/binary operations |
 | 3 | GET/HEAD media mounts `/{path}`, `/memfs/{path}`, configured S3 mounts. Optional write methods and configured HTTP-FLV mount | Byte ranges, MIME and cache headers. Optional `filename` query affects downloads. HLS playlists and segments, DASH manifests and segments, and `token` query for media session authorization |
-| 4 | GET `/iam/user[/{name}]`. POST `/iam/user`. PUT `/iam/user/{name}[/policy]`. DELETE `/iam/user/{name}` | Local identities and scoped policies. Configure Auth0 subject bindings through the v3 configuration API |
+| 4 | GET `/iam/user[/{name}]`. POST `/iam/user`. PUT `/iam/user/{name}[/policy]`. DELETE `/iam/user/{name}` | Local identities and scoped policies. The optional `domain` query selects the acting IAM domain. Delegated changes require an IAM write grant and are limited to ordinary accounts with policies within the caller’s authority. Configure Auth0 subject bindings through the v3 configuration API |
 | 4 | GET `/alias`, `/alias/rule`, `/zone[/{id}]`. POST/PUT aliases and zones. DELETE alias rule or zone | Routing/zone inventory and mutation |
-| 4 | GET `/log`, GET/POST `/metrics`, POST `/events`, `/events/log`, `/events/media/{type}`, `/events/process`. Unversioned optional GET `/metrics` | Logs, metrics schema/query with Prometheus integration, and bounded event subscriptions |
+| 4 | GET `/log`, GET/POST `/metrics`, POST `/events`, `/events/log`, `/events/media/{type}`, `/events/process`. Unversioned optional GET `/metrics` | Logs, metrics descriptors and series with `[unix_seconds, value]` samples, Prometheus integration, and bounded event subscriptions |
 | 5 | GET `/cluster`, `/cluster/{healthy,snapshot,deployments}`. GET and applicable mutations under `/cluster/{process,node,iam,alias,zone,fs,db,events}`. PUT `/cluster/{transfer/{id},leave,reallocation}` | Conditional cluster control plane and replicated entities. Separate cluster service `/v1/*` is evaluated in Phase 5 |
 | 6 | GET `/api/graph`, POST `/api/graph/query` | Playground and GraphQL JSON request with `query`, optional `operationName` and `variables`. GraphQL field-level coverage tracks the underlying features in Phases 2–5 |
 

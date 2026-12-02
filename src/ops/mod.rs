@@ -423,6 +423,35 @@ impl Operations {
                 "",
             );
         }
+        let sample = self.metric_snapshot(&host, engine, media, true).await;
+        if let Ok(mut snapshot) = self.host.lock() {
+            *snapshot = Arc::new(host);
+        }
+        let ts = sample.ts;
+        if let Ok(mut history) = self.measurements.lock() {
+            while history
+                .front()
+                .is_some_and(|value| ts.saturating_sub(value.ts) > self.range as i64)
+                || history.len() >= 512
+            {
+                history.pop_front();
+            }
+            history.push_back(sample);
+        }
+    }
+
+    pub async fn current_metrics(&self, engine: &Engine, media: &Media) -> Metrics {
+        self.metric_snapshot(&self.host(), engine, media, false)
+            .await
+    }
+
+    async fn metric_snapshot(
+        &self,
+        host: &resources::Snapshot,
+        engine: &Engine,
+        media: &Media,
+        emit_events: bool,
+    ) -> Metrics {
         let mut values = BTreeMap::new();
         let mut add = |name, value: Option<f64>| {
             if let Some(value) = value.filter(|value| value.is_finite()) {
@@ -468,7 +497,7 @@ impl Operations {
         let mut restarts = 0u64;
         let mut process_states = [0; PROCESS_STATES.len()];
         let mut jobs = engine.list().await;
-        let subscribers = self.bus.receiver_count() != 0;
+        let subscribers = emit_events && self.bus.receiver_count() != 0;
         if subscribers && !jobs.is_empty() {
             let offset =
                 self.progress_offset.fetch_add(64, Ordering::Relaxed) as usize % jobs.len();
@@ -515,18 +544,20 @@ impl Operations {
             );
         }
         let (viewers, bytes) = media.sessions.metrics();
-        let previous = self.http_viewers.swap(viewers as u64, Ordering::Relaxed);
-        if previous != viewers as u64 {
-            self.emit(
-                "session",
-                if previous < viewers as u64 {
-                    "viewers_increased"
-                } else {
-                    "viewers_decreased"
-                },
-                "",
-                "http",
-            );
+        if emit_events {
+            let previous = self.http_viewers.swap(viewers as u64, Ordering::Relaxed);
+            if previous != viewers as u64 {
+                self.emit(
+                    "session",
+                    if previous < viewers as u64 {
+                        "viewers_increased"
+                    } else {
+                        "viewers_decreased"
+                    },
+                    "",
+                    "http",
+                );
+            }
         }
         add("media_http_viewers", Some(viewers as f64));
         add("media_http_bytes_total", Some(bytes as f64));
@@ -540,7 +571,7 @@ impl Operations {
                     "media_native_bytes_per_second",
                     Some(telemetry.bandwidth_bytes_per_second),
                 );
-                if let Ok(mut previous) = self.publishers.lock() {
+                if emit_events && let Ok(mut previous) = self.publishers.lock() {
                     for (protocol, channel) in telemetry.publisher_names.difference(&previous) {
                         self.emit("media", "add", channel, protocol);
                     }
@@ -563,23 +594,10 @@ impl Operations {
                     .map(|data| data.resident_bytes as f64),
             );
         }
-        if let Ok(mut snapshot) = self.host.lock() {
-            *snapshot = Arc::new(host);
-        }
-        let ts = time::OffsetDateTime::now_utc().unix_timestamp();
-        if let Ok(mut history) = self.measurements.lock() {
-            while history
-                .front()
-                .is_some_and(|value| ts.saturating_sub(value.ts) > self.range as i64)
-                || history.len() >= 512
-            {
-                history.pop_front();
-            }
-            history.push_back(Metrics {
-                ts,
-                values,
-                process_states,
-            });
+        Metrics {
+            ts: time::OffsetDateTime::now_utc().unix_timestamp(),
+            values,
+            process_states,
         }
     }
 

@@ -47,6 +47,8 @@ The local Linux AMD64 follow-up passed formatting, Clippy, 48 standard Rust test
 
 The locked `22122f4` release binary handled 421,086 requests with 16 clients during a 120-second isolated recovery run. Core peak RSS went from 42,180 to 47,044 KiB. FFmpeg crash cleanup, process restart and online backup restoration passed. See the [rerun benchmark](BENCHMARKS.md#dependency-upgrade-rerun) for the management measurements on the same build.
 
+The API and IAM follow-up matched seven additional pinned-Go checks for delegated account management, domain enforcement and current metrics formatting. Local regression tests also cover privilege boundaries and the GraphQL metric sample format. [Operations and IAM](PHASE_4_STATUS.md#delegated-identity-administration)
+
 ## Candidate artifacts
 
 Linux AMD64 and ARM64 native binaries and Core-only container archives were built from `04da01a`. Both candidate jobs passed native HTTP/SIGTERM smoke and the bundled Docker smoke. The bundled test used Ubuntu package `ffmpeg 7:6.1.1-3ubuntu5` on both architectures, checked FFprobe and RTMP/SRT protocol support, and generated H.264 with libx264. The exported images use the read-only root and non-root service profile. [Candidate build and downloads](https://github.com/Castvane/core/actions/runs/45904803421)

@@ -562,7 +562,11 @@ fn operations_paths(spec: &mut Value) {
         ("/api/v3/audit", &["get"][..]),
     ] {
         let query = match path {
-            "/api/v3/log" => &["format", "component"][..],
+            "/api/v3/iam/user" | "/api/v3/iam/user/{name}" | "/api/v3/iam/user/{name}/policy" => {
+                &["domain"][..]
+            }
+            "/api/v3/log" => &["format", "component", "apidomain"][..],
+            "/api/v3/metrics" => &["apidomain"][..],
             "/api/v3/events/media/{kind}" => &["glob"][..],
             "/api/v3/audit" => &["after"][..],
             _ => &[],
@@ -597,6 +601,49 @@ fn operations_paths(spec: &mut Value) {
             };
             if let Some(schema) = schema {
                 operation["requestBody"] = json!({"required":!path.starts_with("/api/v3/events"),"content":schema_content(schema)});
+            }
+            let identity_response = match (path, *method) {
+                ("/api/v3/iam/user", "get") => Some("IdentityList"),
+                ("/api/v3/iam/user", "post") | ("/api/v3/iam/user/{name}", "get" | "put") => {
+                    Some("Identity")
+                }
+                ("/api/v3/iam/user/{name}/policy", "put") => Some("IdentityPolicies"),
+                _ => None,
+            };
+            if let Some(schema) = identity_response {
+                operation["responses"]["200"]["content"] = schema_content(schema);
+                operation["description"] = json!(if *method == "get" {
+                    "Lists or retrieves identities visible to the caller's IAM read policy in the selected domain. Credentials are redacted."
+                } else {
+                    "Administrators or callers with scoped IAM write permission may change ordinary identities within the caller's delegated grants."
+                });
+            }
+            if matches!(
+                (path, *method),
+                ("/api/v3/iam/user/{name}", "delete")
+                    | (
+                        "/api/v3/iam/user/{name}/revoke" | "/api/v3/iam/signing-key/rotate",
+                        "put"
+                    )
+            ) {
+                operation["responses"]["200"] = ok();
+                operation["description"] = json!(if *method == "delete" {
+                    "Delete an ordinary identity within the caller's delegated grants."
+                } else {
+                    "Requires administrator authorization."
+                });
+            }
+            if path.starts_with("/api/v3/iam/") && *method != "get" {
+                operation["responses"]["405"] = error();
+            }
+            let operations_response = match (path, *method) {
+                ("/api/v3/metrics", "get") => Some("MetricDescriptions"),
+                ("/api/v3/metrics", "post") => Some("MetricSeries"),
+                ("/api/v3/log", "get") => Some("ApplicationLog"),
+                _ => None,
+            };
+            if let Some(schema) = operations_response {
+                operation["responses"]["200"]["content"] = schema_content(schema);
             }
             if path.starts_with("/api/v3/events") {
                 operation["responses"]["200"]["content"] =
@@ -644,6 +691,27 @@ fn operations_paths(spec: &mut Value) {
         "auth":{"type":"object","writeOnly":true,"properties":{"api":{"type":"object",
             "properties":{"userpass":{"type":"string","writeOnly":true,"format":"password"}}}}}
     }});
+    schemas["Identity"] = json!({"type":"object",
+        "required":["name","alias","created_at","updated_at","superuser","active","auth","policies"],
+        "properties":{
+            "name":{"type":"string"},"alias":{"type":"string"},
+            "created_at":{"type":"integer"},"updated_at":{"type":"integer"},
+            "superuser":{"type":"boolean"},"active":{"type":"boolean"},
+            "policies":{"$ref":"#/components/schemas/IdentityPolicies"},
+            "auth":{"type":"object","properties":{
+                "api":{"type":"object","properties":{"userpass":{"const":""},
+                    "auth0":{"type":"object","properties":{
+                        "user":{"const":""},"tenant":{"type":"object","properties":{
+                            "domain":{"const":""},"audience":{"const":""},"client_id":{"const":""}
+                        }}
+                    }}
+                }},
+                "services":{"type":"object","properties":{"basic":{"const":[]},"token":{"const":[]},"session":{"const":[]}}}
+            }}
+        }
+    });
+    schemas["IdentityList"] =
+        json!({"type":"array","items":{"$ref":"#/components/schemas/Identity"}});
     schemas["IdentityPolicies"] = json!({"type":"array","maxItems":64,"items":{"type":"object",
     "required":["domain","types","resource","actions"],"properties":{
         "domain":{"type":"string"},"types":{"type":"array","items":{"type":"string"}},
@@ -652,8 +720,36 @@ fn operations_paths(spec: &mut Value) {
     }}});
     schemas["ZoneWrite"] = json!({"type":"object","properties":{"id":{"type":"string"},
         "limits":{"type":"object","additionalProperties":{"type":"number","minimum":0}}}});
+    schemas["ApplicationLog"] = json!({"description":"Console strings by default. With format=raw, records contain safe structured fields.",
+    "anyOf":[{"type":"array","items":{"type":"string"}},{"type":"array","items":{"type":"object",
+        "required":["ts","component","level","message"],"properties":{
+            "ts":{"type":["string","null"],"format":"date-time"},"component":{"type":"string"},
+            "level":{"type":"string"},"message":{"type":"string"}
+        }
+    }}]});
+    schemas["MetricDescriptions"] = json!({"type":"array","items":{"type":"object",
+        "required":["name","description","labels"],"properties":{
+            "name":{"type":"string"},"description":{"type":"string"},
+            "labels":{"type":"array","items":{"type":"string"}}
+        }
+    }});
+    schemas["MetricSeries"] = json!({"type":"object","required":["timerange_sec","interval_sec","metrics"],
+        "properties":{
+            "timerange_sec":{"type":"integer"},"interval_sec":{"type":"integer"},
+            "metrics":{"type":"array","items":{"type":"object","required":["name","labels","values"],
+                "properties":{
+                    "name":{"type":"string"},"labels":{"type":"object","additionalProperties":{"type":"string"}},
+                    "values":{"type":"array","items":{"type":"array","minItems":2,"maxItems":2,
+                        "prefixItems":[{"type":"integer","description":"Unix seconds"},{"type":"number"}],
+                        "items":false
+                    }}
+                }
+            }}
+        }
+    });
     schemas["MetricsQuery"] = json!({"type":"object","properties":{
-        "timerange_sec":{"type":"integer","minimum":0},"interval_sec":{"type":"integer","minimum":0},
+        "timerange_sec":{"type":"integer","minimum":0,"default":0,
+            "description":"Zero requests a current sample. A positive duration queries available history."},"interval_sec":{"type":"integer","minimum":0},
         "metrics":{"type":"array","maxItems":128,"items":{"type":"object","required":["name"],
             "properties":{"name":{"type":"string"},"labels":{"type":"object","additionalProperties":{"type":"string"}}}}}
     }});

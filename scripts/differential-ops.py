@@ -47,6 +47,47 @@ def compare_shape(base, fixture, username, password):
     finally:
         results["identity deleted"] = call("DELETE", f"{iam}/{fixture}") == "OK"
 
+    administrator = token
+    delegate, child = fixture + "-delegate", fixture + "-child"
+    delegated_password = uuid.uuid4().hex
+    domain = "fixture-domain"
+    scoped_iam = f"{iam}?domain={domain}"
+    scoped_child = f"{iam}/{child}?domain={domain}"
+    child_created = False
+    call("POST", iam, payload={
+        "name": delegate, "auth": {"api": {"userpass": delegated_password}},
+        "policies": [
+            {"domain": "$none", "types": ["api"], "resource": "/api/**", "actions": ["any"]},
+            {"domain": domain, "types": ["iam"], "resource": child, "actions": ["read", "write"]},
+            {"domain": domain, "types": ["process"], "resource": "visible", "actions": ["read"]},
+        ],
+    })
+    try:
+        token = call("POST", "/api/login", payload={
+            "username": delegate, "password": delegated_password,
+        })["access_token"]
+        child_rules = [{"domain": domain, "types": ["process"], "resource": "visible", "actions": ["read"]}]
+        created = call("POST", scoped_iam, payload={
+            "name": child, "alias": "Delegated child", "auth": {"api": {"userpass": uuid.uuid4().hex}},
+            "policies": child_rules,
+        })
+        child_created = True
+        results["delegated creation"] = (created["name"], created["alias"], created["superuser"])
+        results["delegated domain denied"] = call("GET", f"{iam}/{child}", 403)["code"]
+        listed = call("GET", scoped_iam)
+        results["delegated scoped listing"] = child in [row["name"] for row in listed]
+        updated = call("PUT", scoped_child, payload={"alias": "Updated by delegate"})
+        results["delegated update"] = (updated["name"], updated["alias"])
+        cleared = call("PUT", f"{iam}/{child}/policy?domain={domain}", payload=[])
+        results["delegated policy replacement"] = cleared == []
+        results["delegated removal"] = call("DELETE", scoped_child) == "OK"
+        child_created = False
+    finally:
+        token = administrator
+        if child_created:
+            call("DELETE", f"{iam}/{child}")
+        call("DELETE", f"{iam}/{delegate}")
+
     zone = "/api/v3/zone"
     limits = {"cpu_usage": 25, "memory_mbytes": 32}
     result = call("POST", zone, payload={"id": fixture, "limits": limits})
@@ -85,6 +126,14 @@ def compare_shape(base, fixture, username, password):
     results["process JSON heartbeat"] = heartbeat("/api/v3/events/process", "application/x-json-stream")
     metric = next(row for row in call("GET", "/api/v3/metrics") if row["name"] == "restream_state")
     results["process state metric descriptor"] = metric["labels"]
+    current = call("POST", "/api/v3/metrics", payload={
+        "timerange_sec": 0, "metrics": [{"name": "uptime_uptime"}],
+    })
+    points = current["metrics"][0]["values"]
+    results["current metric tuple"] = (
+        len(points), len(points[0]), isinstance(points[0][0], int),
+        isinstance(points[0][1], (int, float)),
+    )
     return results
 
 

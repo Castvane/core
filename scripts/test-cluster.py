@@ -220,20 +220,29 @@ def media_running(node, owner=None):
 
 def exercise(binary, root, upgrade_from=None):
     ids = (1, 2, 3, 4)
-    certificates(root, ids)
-    assigned_ports = ports(8)
-    api_ports, raft_ports = assigned_ports[:4], assigned_ports[4:]
+    certificates(root, (*ids, 5))
+    assigned_ports = ports(9)
+    api_ports, raft_ports, expired_port = assigned_ports[:4], assigned_ports[4:8], assigned_ports[8]
     links = {(source, destination): Link(port)
              for source in ids for destination, port in zip(ids, raft_ports)}
 
     def peer_list(source):
-        return {
-            node: {"address": f"https://127.0.0.1:{links[source, node].port}",
+        peers = {
+            str(node): {"address": f"https://127.0.0.1:{links[source, node].port}",
                    "certificate": str(root / f"{node}.pem"),
                    "playback_origin": f"https://worker-{node}.example.test",
                    "node": {"name": f"node-{node}", "role": {1: "control", 4: "worker"}.get(node, "combined")}}
             for node in ids
         }
+        peers["5"] = {"address": f"https://127.0.0.1:{expired_port}", "certificate": str(root / "5.pem")}
+        if upgrade_from is None:
+            set_enrollment_windows(peers)
+        return peers
+
+    def set_enrollment_windows(peers):
+        peers["4"]["enrollment_expires_at"] = "2099-01-01T00:00:00Z"
+        peers["5"]["enrollment_expires_at"] = "2000-01-01T00:00:00Z"
+
     cohort = {
         node: Node(upgrade_from or binary, root, node, api, {
             "cluster": "fixture", "id": node, "bind": f"127.0.0.1:{raft}", "lease_ms": 8000,
@@ -262,6 +271,9 @@ def exercise(binary, root, upgrade_from=None):
                 member = cohort[voter]
                 member.stop()
                 member.binary = binary
+                options = json.loads(member.options.read_text())
+                set_enrollment_windows(options["peers"])
+                member.options.write_text(json.dumps(options))
                 member.start()
                 leader_node = eventually(leader, "no quorum after rolling upgrade")
                 assert leader_node.call("GET", "/db/kv/pre-upgrade")["value"] == "retained"
@@ -313,6 +325,9 @@ def exercise(binary, root, upgrade_from=None):
         leader_node.call("POST", "/alias", {"pattern": "^/test-alias$", "target": "/fixture.txt"})
 
         started = time.monotonic()
+        leader_node.call("POST", "/node/5", expected=409)
+        leader_node.call("PUT", "/membership", [1, 2, 3, 5], expected=409)
+        leader_node.call("GET", "/node/5", expected=404)
         leader_node.call("POST", "/node/4")
         assert any(node["id"] == "4" and not node["voter"] for node in leader_node.call("GET", "/node"))
         print(f"learner enrollment {time.monotonic() - started:.3f}s", flush=True)

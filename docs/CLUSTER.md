@@ -24,7 +24,9 @@ The following file configures the first voter. Copy the peer list to all three n
       }
     }
 
-Use combined nodes for voting and media, control nodes for voting without media, and worker nodes for media without a vote. For dedicated control-plane deployment, set all three voter roles to control and provision separate workers. A worker is a non-voting learner. Include it in the trust files and enroll it through POST /api/v3/cluster/node/{id} on the leader. PUT /api/v3/cluster/membership accepts a complete set of provisioned voting IDs. The bootstrap list applies only to an empty durable Raft store. Listener, trust, peer bindings and lease changes require restart.
+Use combined nodes for voting and media, control nodes for voting without media, and worker nodes for media without a vote. For dedicated control-plane deployment, set all three voter roles to control and provision separate workers. A worker is a non-voting learner. Include it in the trust files and enroll it through POST /api/v3/cluster/node/{id} on the leader. PUT /api/v3/cluster/membership accepts a complete set of provisioned voting IDs. The bootstrap list applies only to an empty durable Raft store.
+
+Set an optional `enrollment_expires_at` on a provisioned peer to close its enrollment window at an RFC3339 timestamp, for example `"2027-01-15T12:00:00Z"`. New enrollment and voter promotion of a peer that has yet to join return HTTP 409 after the deadline. Existing membership and bootstrap membership follow their own lifecycle. Distribute the same peer configuration to the control nodes and synchronize their clocks. Upgrade the nodes before adding the optional field to their configuration. Listener, trust, peer bindings and lease changes require restart.
 
 To reproduce the local four-node deployment with generated TLS material and real FFmpeg, run the following from the repository.
 

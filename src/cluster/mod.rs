@@ -22,6 +22,7 @@ use openraft::{
 use rustls::pki_types::{CertificateDer, pem::PemObject};
 use serde::Deserialize;
 use serde_json::{Value, json};
+use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 use tokio::{
     net::TcpListener,
     sync::{Mutex, Semaphore},
@@ -69,6 +70,7 @@ pub struct PeerConfig {
     address: String,
     playback_origin: Option<String>,
     certificate: PathBuf,
+    enrollment_expires_at: Option<String>,
     #[serde(default)]
     node: Node,
 }
@@ -77,6 +79,7 @@ pub struct Peer {
     pub address: String,
     pub playback_origin: Option<String>,
     pub certificate: CertificateDer<'static>,
+    enrollment_expires_at: Option<OffsetDateTime>,
     pub node: Node,
 }
 
@@ -210,6 +213,12 @@ impl Cluster {
             }) {
                 return Err("cluster playback origin must be an HTTPS origin".into());
             }
+            let enrollment_expires_at = peer
+                .enrollment_expires_at
+                .as_deref()
+                .map(|value| OffsetDateTime::parse(value, &Rfc3339))
+                .transpose()
+                .map_err(|_| "cluster peer enrollment deadline must be an RFC3339 timestamp")?;
             peers.insert(
                 id,
                 Peer {
@@ -217,6 +226,7 @@ impl Cluster {
                     playback_origin: playback_origin
                         .map(|origin| origin.origin().ascii_serialization()),
                     certificate,
+                    enrollment_expires_at,
                     node: peer.node,
                 },
             );
@@ -461,10 +471,29 @@ impl Cluster {
         )
     }
 
+    fn enrollment_allowed(&self, id: u64) -> Result<(), Failure> {
+        let peer = self.peers.get(&id).ok_or(Failure::Invalid)?;
+        if peer
+            .enrollment_expires_at
+            .is_some_and(|deadline| deadline <= OffsetDateTime::now_utc())
+            && self
+                .raft
+                .metrics()
+                .borrow_watched()
+                .membership_config
+                .get_node(&id)
+                .is_none()
+        {
+            return Err(Failure::EnrollmentExpired);
+        }
+        Ok(())
+    }
+
     pub async fn enroll(&self, id: u64) -> Result<(), Failure> {
         let _update = self.topology.try_lock().map_err(|_| Failure::Conflict)?;
         let peer = self.peers.get(&id).ok_or(Failure::Invalid)?;
         self.quorum().await?;
+        self.enrollment_allowed(id)?;
         tokio::time::timeout(
             Duration::from_secs(4),
             self.raft
@@ -503,6 +532,9 @@ impl Cluster {
             return Err(Failure::Invalid);
         }
         self.quorum().await?;
+        for id in &ids {
+            self.enrollment_allowed(*id)?;
+        }
         tokio::time::timeout(
             Duration::from_secs(8),
             self.raft.change_membership(ids, false),
@@ -660,6 +692,7 @@ pub enum Failure {
     Invalid,
     Missing,
     Conflict,
+    EnrollmentExpired,
     Full,
     Unavailable,
     Uncertain,

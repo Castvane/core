@@ -113,6 +113,9 @@ impl From<Failure> for ApiError {
                 StatusCode::CONFLICT,
                 "cluster revision or resource conflict",
             ),
+            Failure::EnrollmentExpired => {
+                Self::Http(StatusCode::CONFLICT, "cluster enrollment window expired")
+            }
             Failure::Full => {
                 Self::Http(StatusCode::INSUFFICIENT_STORAGE, "cluster capacity reached")
             }

@@ -739,6 +739,15 @@ fn cluster_paths(spec: &mut Value) {
         "content":schema_content("ClusterNodeVersion")
     });
 
+    let enroll = &mut spec["paths"]["/api/v3/cluster/node/{id}"]["post"];
+    enroll["description"] = json!(
+        "Enroll a preprovisioned peer as a learner. A new enrollment must start before its configured deadline. Requires an administrator on the leader with quorum."
+    );
+    enroll["parameters"][0]["schema"] = json!({"type":"integer","minimum":1});
+    enroll["responses"]["200"] = ok();
+    enroll["responses"]["409"] = json!({"description":"Enrollment window expired or a conflicting change is in progress",
+        "content":schema_content("Error")});
+
     let transfer = &mut spec["paths"]["/api/v3/cluster/transfer/{id}"]["put"];
     transfer["description"] = json!(
         "Transfer leadership to a current voter. Requires the leader, an administrator, quorum and a writable API."

@@ -364,6 +364,16 @@ async fn authorize(
         .strip_prefix("/api/v3/cluster/process/")
         .and_then(|suffix| suffix.split_once('/'))
         .is_some_and(|(_, operation)| operation == "probe");
+    let playout_write = path
+        .strip_prefix("/api/v3/process/")
+        .and_then(|suffix| suffix.split_once('/'))
+        .is_some_and(|(_, operation)| {
+            let segments: Vec<_> = operation.split('/').take(5).collect();
+            matches!(
+                segments.as_slice(),
+                ["playout", _, "reopen"] | ["playout", _, "errorframe", "encode"]
+            )
+        });
     let read_post = matches!(path, "/api/v3/metrics" | "/api/graph/query")
         || path.starts_with("/api/v3/events")
         || path.starts_with("/api/v3/cluster/events");
@@ -373,7 +383,8 @@ async fn authorize(
     ) && !read_post)
         || reload
         || probe
-        || cluster_probe;
+        || cluster_probe
+        || playout_write;
     // Serialize policy decisions and writes so a request cannot write with a stale policy.
     let _guard = if write
         && [
@@ -621,7 +632,7 @@ async fn discovery(
             media: true,
             clustering: app.cluster.is_some(),
             graphql: true,
-            playout: false,
+            playout: app.processes.playout_available().await,
             transports,
         },
     }))

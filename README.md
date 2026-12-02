@@ -4,6 +4,10 @@ Castvane Core is an independent MIT-licensed Rust engine for FFmpeg orchestratio
 
 Production deployments target Linux AMD64 and ARM64, natively or in Docker. Native Windows AMD64 builds are available for development. Encrypted SRT playback is unsupported on Windows. This repository builds the Core-only OCI image for GitHub Container Registry and Docker Hub. A separate distribution repository will build the plug-and-play image with FFmpeg and FFprobe. The [Windows guide](docs/WINDOWS.md) covers MSVC builds, operator-supplied FFmpeg, and running the portable executable without WSL or Docker.
 
+## Live playout
+
+Use the [Castvane FFmpeg 9.1 build](https://github.com/Castvane/ffmpeg) with `CORE_PLAYOUT_ENABLE=true`. Prefix the configured input address with `playout:` to enable status, reopening, compatible source switching, and keyframe downloads. [Playout API](docs/PHASE_3_STATUS.md#rest-api)
+
 ## Development
 
 Install Rust using rustup (the repository pins the toolchain), then run:

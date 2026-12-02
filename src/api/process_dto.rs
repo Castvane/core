@@ -228,8 +228,13 @@ fn progress(
     inputs: &[(String, String)],
     outputs: &[(String, String)],
 ) -> Value {
-    fn io(items: &[(String, String)], streams: &[engine::StreamProgress]) -> Vec<Value> {
+    fn io(
+        items: &[(String, String)],
+        streams: &[engine::StreamProgress],
+        formats: &[engine::StreamFormat],
+    ) -> Vec<Value> {
         let mut result = Vec::new();
+        let fallback = engine::StreamFormat::default();
         for (index, (id, address)) in items.iter().enumerate() {
             let mut found = streams
                 .iter()
@@ -241,18 +246,35 @@ fn progress(
                 .into_iter()
                 .chain(found);
             for stream in matching {
-                result.push(json!({
-                    "id":id,"address":address,"index":index,"stream":stream.stream,"format":"","type":"","codec":"","coder":"",
-                    "profile":0,"level":0,"frame":stream.frame,"keyframe":stream.keyframe,"framerate":stream.framerate,
-                    "fps":stream.framerate.avg,"packet":stream.packet,"pps":0,"size_kb":stream.size_bytes / 1024,
-                    "bitrate_kbit":0,"extradata_size_bytes":stream.extradata_size_bytes,"iomap":[],"avstream":null,"tee":[]
-                }));
+                let format = formats
+                    .iter()
+                    .find(|item| (item.index, item.stream) == (index, stream.stream))
+                    .unwrap_or(&fallback);
+                let mut value = json!({
+                    "id":id,"address":address,"index":index,"stream":stream.stream,
+                    "format":format.format,"type":format.kind,"codec":format.codec,"coder":format.coder,
+                    "profile":format.profile,"level":format.level,"frame":stream.frame,"keyframe":stream.keyframe,
+                    "framerate":stream.framerate,"fps":stream.framerate.avg,"packet":stream.packet,
+                    "pps":0,"size_kb":stream.size_bytes / 1024,"bitrate_kbit":format.bitrate_kbps,
+                    "extradata_size_bytes":stream.extradata_size_bytes,"iomap":[],"avstream":null,"tee":[]
+                });
+                if format.kind == "video" {
+                    value["pix_fmt"] = json!(format.pix_fmt);
+                    value["width"] = json!(format.width);
+                    value["height"] = json!(format.height);
+                } else if format.kind == "audio" {
+                    value["sample_fmt"] = json!(format.sample_fmt);
+                    value["sampling_hz"] = json!(format.sampling_hz);
+                    value["layout"] = json!(format.layout);
+                    value["channels"] = json!(format.channels);
+                }
+                result.push(value);
             }
         }
         result
     }
     json!({
-        "started":progress.started, "inputs":io(inputs,&progress.inputs),"outputs":io(outputs,&progress.outputs),"mapping":{"graphs":[],"mapping":[]},
+        "started":progress.started, "inputs":io(inputs,&progress.inputs,&progress.input_formats),"outputs":io(outputs,&progress.outputs,&progress.output_formats),"mapping":{"graphs":[],"mapping":[]},
         "frame":progress.frame,"packet":progress.packet,"fps":progress.fps,"q":progress.quality,
         "size_kb":progress.bytes / 1024,"time":progress.seconds,"bitrate_kbit":progress.bitrate,
         "speed":progress.speed,"drop":progress.drop,"dup":progress.dup

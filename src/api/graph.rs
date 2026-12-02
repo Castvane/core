@@ -386,19 +386,10 @@ async fn resolve(
                 return Ok(value);
             }
             if name == "playoutStatus" {
-                let input = arg("input")?;
-                if !entry
-                    .job()
-                    .config
-                    .inputs
-                    .iter()
-                    .any(|item| item.id == input)
-                {
-                    return Err(Error::new("unknown process or input"));
-                }
-                return Err(Error::new(
-                    "playout requires the Restreamer FFmpeg control extension",
-                ));
+                let Json(value) = super::media::playout_status(app, &entry, &arg("input")?)
+                    .await
+                    .map_err(api_error)?;
+                return Ok(value);
             }
             let params = process::Params::graph(
                 graph_fields(ctx),

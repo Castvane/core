@@ -30,10 +30,20 @@ The methods below are registered under `/api/v3`. Control routes use Phase 1 aut
 | `/widget/process/{id}` | GET | Public uptime and viewer totals with optional `domain`. |
 | `/alias` | GET, POST, PUT | List, add or replace ordered `{pattern,target}` rules. |
 | `/alias/rule` | GET, PUT, DELETE | Read, update or delete a rule identified by the `pattern` query parameter. |
-| `/process/{id}/playout/{input}/status`, `/reopen`, `/keyframe/{name}`, `/errorframe/encode` | GET | 404 when disabled or input is unknown. |
-| `/process/{id}/playout/{input}/stream`, `/errorframe/{name}` | PUT, plus POST for error frame | 404 when disabled or input is unknown. |
+| `/process/{id}/playout/{input}/status` | GET | Legacy status envelope for the running input. |
+| `/process/{id}/playout/{input}/reopen` | GET | Administrator operation. 200 after FFmpeg acknowledges the reopen. |
+| `/process/{id}/playout/{input}/keyframe/{name}` | GET | JPEG by default, PNG for names ending in `.png`. |
+| `/process/{id}/playout/{input}/stream` | PUT | Plain-text source address. 204 after a successful switch, 409 for incompatible stream parameters or a pending command. |
+| `/process/{id}/playout/{input}/errorframe/encode`, `/errorframe/{name}` | GET for encode. PUT or POST for upload. | Image fallback encoding is unavailable and returns 501. |
 
-Playout uses HTTP controls exported by Restreamer's extended FFmpeg, including live input reconfiguration, stream switching and error frames. For a known input with playout enabled, Rust returns 501 and identifies the dependency. Standard FFmpeg can switch sources through a v3 process update or restart and extract still frames through a separate process. Those operations interrupt playback or start a new execution. Live extension control is unavailable in this phase.
+Live playout status, reopen, source switching, and keyframe downloads use the private control channel in Castvane FFmpeg 9.1. Install the FFmpeg and FFprobe pair from [Castvane/ffmpeg](https://github.com/Castvane/ffmpeg), set `CORE_PLAYOUT_ENABLE=true`, and prefix an input address with `playout:`. For example, use `playout:/srv/media/source.ts` with an absolute path, or `playout:https://media.example.net/live/index.m3u8`. Core discovers the supported demuxer at runtime. Switching requires a compatible stream layout, retains the FFmpeg process, and applies the configured input access policy. Reopen and switch require administrator access and a writable API. Keyframes can be decoded as JPEG or PNG. An unavailable extension returns 501. Image-based fallback encoding and the original AVstream diagnostics remain open.
+
+Run the real playout integration test with the patched binaries installed:
+
+```sh
+CASTVANE_TEST_FFMPEG=/path/to/ffmpeg CASTVANE_TEST_FFPROBE=/path/to/ffprobe \
+  cargo test --locked --test media castvane_ffmpeg_playout_switches_sources_without_restarting -- --ignored
+```
 
 Swagger JSON is served at `/api/swagger/doc.json`. The corresponding public HTTP-FLV mount defaults to `/rtmp/{path}` when enabled.
 

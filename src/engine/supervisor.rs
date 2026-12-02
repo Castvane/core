@@ -203,6 +203,7 @@ impl Supervisor {
                 runtime.usage = Default::default();
                 runtime.inputs.clear();
                 runtime.outputs.clear();
+                runtime.playout = None;
                 run
             };
             if let Err(error) = self
@@ -260,11 +261,15 @@ impl Supervisor {
     async fn execute(
         &mut self,
         job: &Job,
-        command: CommandLine,
+        mut command: CommandLine,
         options: &Options,
         state: &Arc<Mutex<Runtime>>,
         updates: &mut watch::Receiver<Intent>,
     ) -> Exit {
+        let playout = match super::playout::Playout::prepare(&mut command).await {
+            Ok(control) => control,
+            Err(error) => return Exit::failed(error.public()),
+        };
         let now = Instant::now();
         {
             let mut runtime = lock(state);
@@ -337,6 +342,7 @@ impl Supervisor {
             let mut runtime = lock(state);
             runtime.execution = Execution::Running;
             runtime.pid = Some(pid);
+            runtime.playout = playout;
             runtime.usage = usage.clone();
         }
         let _ = self.events.send(Event {

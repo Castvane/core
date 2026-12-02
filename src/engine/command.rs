@@ -13,6 +13,7 @@ type Key = (String, String);
 #[derive(Clone)]
 pub struct Options {
     pub ffmpeg: PathBuf,
+    pub playout_enabled: bool,
     media: crate::media::Endpoints,
     pub ffprobe: PathBuf,
     pub launcher: Option<PathBuf>,
@@ -101,6 +102,7 @@ impl Options {
         }
         Ok(Self {
             ffmpeg,
+            playout_enabled: document["playout"]["enable"].as_bool().unwrap_or(false),
             media: Default::default(),
             ffprobe: probe,
             launcher: overrides.launcher.clone(),
@@ -233,6 +235,13 @@ impl Options {
         Ok(())
     }
 
+    pub fn validate_playout_source(&self, address: &str) -> Result<(), Error> {
+        if address.len() > 2048 || address.starts_with("playout:") {
+            return Err(Error::Invalid("invalid playout input address"));
+        }
+        evaluate_address(&self.input, address, true)
+    }
+
     pub fn build(
         &self,
         config: &Config,
@@ -241,6 +250,7 @@ impl Options {
     ) -> Result<CommandLine, Error> {
         self.validate(config)?;
         validate_references(config, jobs)?;
+        let mut playout = Vec::new();
         let mut original = Vec::new();
         let mut actual = Vec::new();
         let mut secrets = Vec::new();
@@ -291,10 +301,39 @@ impl Options {
             } else {
                 context.string(&input.address, Some((input, true)))?
             };
-            evaluate_address(&self.input, &address, true)?;
+            let address = if let Some(source) = address.strip_prefix("playout:") {
+                if config.scoped {
+                    return Err(Error::Forbidden(
+                        "playout inputs require administrator authorization",
+                    ));
+                }
+                if !self.playout_enabled || opts.iter().any(|option| option == "-f") {
+                    return Err(Error::Invalid(
+                        "playout requires enabled playout and automatic input format detection",
+                    ));
+                }
+                self.validate_playout_source(source)?;
+                playout.push((
+                    actual.len() + opts.len() + 3,
+                    input.id.clone(),
+                    source.to_owned(),
+                ));
+                source.to_owned()
+            } else {
+                evaluate_address(&self.input, &address, true)?;
+                address
+            };
             original.extend(opts.iter().cloned());
             original.extend(["-i".into(), address.clone()]);
             actual.extend(opts.iter().cloned());
+            if playout.last().is_some_and(|(_, id, _)| id == &input.id) {
+                actual.extend([
+                    "-f".into(),
+                    "castvane_playout".into(),
+                    "-playout_control".into(),
+                    String::new(),
+                ]);
+            }
             actual.extend(["-i".into(), address.clone()]);
             inputs.push(Resolved {
                 id: input.id.clone(),
@@ -351,6 +390,9 @@ impl Options {
             "-stats_period".into(),
             "0.5".into(),
         ];
+        for (index, _, _) in &mut playout {
+            *index += args.len();
+        }
         args.extend(actual);
         let mut redactor = Redactor { secrets };
         for endpoint in inputs.iter().chain(&outputs) {
@@ -365,6 +407,7 @@ impl Options {
         redactor.secrets.dedup();
         let display = original.iter().map(|arg| redactor.clean(arg)).collect();
         Ok(CommandLine {
+            playout,
             args,
             display,
             inputs,
@@ -504,6 +547,7 @@ pub fn validate_references(
 }
 
 pub struct CommandLine {
+    pub playout: Vec<(usize, String, String)>,
     pub args: Vec<String>,
     pub display: Vec<String>,
     pub inputs: Vec<Resolved>,
@@ -828,6 +872,7 @@ impl Expansion<'_> {
                         | "vstats_file"
                         | "sdp_file"
                         | "print_graphs_file"
+                        | "playout_control"
                 )
                 || flag.starts_with("protocol_")
                 || flag.starts_with("stats_")

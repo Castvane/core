@@ -70,20 +70,31 @@ pub fn routes() -> Router<Arc<App>> {
             "/alias/rule",
             get(alias_get).put(alias_update).delete(alias_delete),
         )
-        .route("/process/{id}/playout/{input}/status", get(playout))
-        .route("/process/{id}/playout/{input}/reopen", get(playout))
-        .route("/process/{id}/playout/{input}/stream", put(playout))
+        .route(
+            "/process/{id}/playout/{input}/status",
+            get(playout).layer(Extension(PlayoutOperation::Status)),
+        )
+        .route(
+            "/process/{id}/playout/{input}/reopen",
+            get(playout).layer(Extension(PlayoutOperation::Reopen)),
+        )
+        .route(
+            "/process/{id}/playout/{input}/stream",
+            put(playout).layer(Extension(PlayoutOperation::Switch)),
+        )
         .route(
             "/process/{id}/playout/{input}/keyframe/{*name}",
-            get(playout),
+            get(playout).layer(Extension(PlayoutOperation::Keyframe)),
         )
         .route(
             "/process/{id}/playout/{input}/errorframe/encode",
-            get(playout),
+            get(playout).layer(Extension(PlayoutOperation::ErrorFrame)),
         )
         .route(
             "/process/{id}/playout/{input}/errorframe/{*name}",
-            put(playout).post(playout),
+            put(playout)
+                .post(playout)
+                .layer(Extension(PlayoutOperation::ErrorFrame)),
         )
 }
 
@@ -622,30 +633,109 @@ fn alias_pattern(request: &Request) -> Result<String, ApiError> {
         .ok_or(ApiError::bad_request("pattern is required"))
 }
 
+#[derive(Clone, Copy)]
+enum PlayoutOperation {
+    Status,
+    Reopen,
+    Switch,
+    Keyframe,
+    ErrorFrame,
+}
+
+async fn playout_control(
+    app: &App,
+    entry: &crate::engine::Entry,
+    input: &str,
+) -> Result<Arc<crate::engine::playout::Playout>, ApiError> {
+    let record = app.store.read().await?;
+    if app.effective(&record)?["playout"]["enable"].as_bool() != Some(true)
+        || !entry
+            .job()
+            .config
+            .inputs
+            .iter()
+            .any(|item| item.id == input)
+    {
+        return Err(ApiError::not_found());
+    }
+    if !app.processes.playout_available().await {
+        return Err(ApiError::Http(
+            StatusCode::NOT_IMPLEMENTED,
+            "playout requires Castvane FFmpeg with live playout support",
+        ));
+    }
+    Ok(app.processes.playout(entry, input).await?)
+}
+
+pub(super) async fn playout_status(
+    app: &App,
+    entry: &crate::engine::Entry,
+    input: &str,
+) -> JsonResponse {
+    let control = playout_control(app, entry, input).await?;
+    Ok(Json(control.status(input).await?))
+}
+
 async fn playout(
     State(app): State<Arc<App>>,
     Path(vars): Path<BTreeMap<String, String>>,
+    Extension(operation): Extension<PlayoutOperation>,
     request: Request,
-) -> JsonResponse {
-    let record = app.store.read().await?;
-    if app.effective(&record)?["playout"]["enable"].as_bool() != Some(true) {
-        return Err(ApiError::not_found());
-    }
+) -> Result<Response, ApiError> {
     let key = (
         query(&request, "domain").unwrap_or_default(),
         vars.get("id").cloned().ok_or(Error::Missing)?,
     );
-    let job = app.processes.get(&key).await?.job();
-    if !job
-        .config
-        .inputs
-        .iter()
-        .any(|input| vars.get("input") == Some(&input.id))
-    {
-        return Err(ApiError::not_found());
+    let entry = app.processes.get(&key).await?;
+    let input = vars.get("input").ok_or(Error::Missing)?;
+    if matches!(operation, PlayoutOperation::Status) {
+        return Ok(playout_status(&app, &entry, input).await?.into_response());
     }
-    Err(ApiError::Http(
-        StatusCode::NOT_IMPLEMENTED,
-        "playout requires the Restreamer FFmpeg control extension",
-    ))
+    if request.method() == axum::http::Method::HEAD
+        && matches!(
+            operation,
+            PlayoutOperation::Reopen | PlayoutOperation::ErrorFrame
+        )
+    {
+        return Err(ApiError::Http(
+            StatusCode::METHOD_NOT_ALLOWED,
+            "Method Not Allowed",
+        ));
+    }
+    let control = playout_control(&app, &entry, input).await?;
+    match operation {
+        PlayoutOperation::Reopen => {
+            control.change(input, None).await?;
+            Ok((StatusCode::OK, "OK").into_response())
+        }
+        PlayoutOperation::Switch => {
+            let bytes = axum::body::to_bytes(request.into_body(), 2048)
+                .await
+                .map_err(|_| {
+                    ApiError::Http(StatusCode::PAYLOAD_TOO_LARGE, "playout source is too long")
+                })?;
+            let address = std::str::from_utf8(&bytes)
+                .map_err(|_| ApiError::bad_request("invalid playout source encoding"))?;
+            app.processes.validate_playout_source(address)?;
+            control.change(input, Some(address)).await?;
+            Ok(StatusCode::NO_CONTENT.into_response())
+        }
+        PlayoutOperation::Keyframe => {
+            let png = vars.get("name").is_some_and(|name| name.ends_with(".png"));
+            let image = app.processes.playout_image(&control, input, png).await?;
+            Ok((
+                [(
+                    axum::http::header::CONTENT_TYPE,
+                    if png { "image/png" } else { "image/jpeg" },
+                )],
+                image,
+            )
+                .into_response())
+        }
+        PlayoutOperation::ErrorFrame => Err(ApiError::Http(
+            StatusCode::NOT_IMPLEMENTED,
+            "this FFmpeg playout interface does not support error-frame encoding",
+        )),
+        PlayoutOperation::Status => Err(ApiError::Internal("unreachable playout operation")),
+    }
 }

@@ -73,7 +73,7 @@ The control API still runs beside third-party media executables. The process sup
 | --- | --- | --- |
 | 0–1 Bootstrap, API and authentication | Native CI baseline, persistent config, local JWT, API fixtures, and the versioned UI discovery contract | Verify downstream UI integration and complete per-operation contracts. Legacy browser results remain historical evidence. |
 | 2 Process engine | Real FFmpeg supervision, standard and patched FFmpeg 9.1 numeric progress, scheduling, recovery, persistence and scoped process settings | Full fields and limits for custom FFmpeg extensions and additional legacy shapes remain open. |
-| 3 Media and storage | Disk, memory, S3, MediaMTX-compatible RTMP/RTMPS/SRT, HLS, DASH, HTTP-FLV, sessions and aliases | Live playout requires extended FFmpeg. Some wire telemetry, provider and player acceptance remain open. |
+| 3 Media and storage | Disk, memory, S3, MediaMTX-compatible RTMP/RTMPS/SRT, HLS, DASH, HTTP-FLV, sessions and aliases | Live playout needs Castvane FFmpeg 9.1. Error-frame encoding, extended telemetry, provider and player acceptance remain open. |
 | 4 Operations and IAM | Local IAM and explicit deny, Auth0 exchange, metrics, health, bounded events/audit, TLS and ACME | Live Auth0 tenant acceptance, broader metrics, and physical hardware tests remain open. Local and replicated account administration support domain-scoped delegation and explicit session revocation. |
 | 5 Clustering | Raft and mTLS, quorum-fenced scheduling, remote diagnostics, leases, IAM, zones, aliases and KV | Complete membership lifecycle, live identity/CA rotation, distributed TLS, richer placement, cross-node references and legacy cluster route parity remain open. See [Phase 5](PHASE_5_STATUS.md#open-phase-5-work). |
 | 6 Distribution | CLI, candidate recipes, migration, backups, release policy and packaging | Validate remaining legacy wire shapes, broad migration acceptance, remaining cluster recovery procedures, sustained testing, physical GPU profiles, live Docker Hub promotion verification and stable publication. |
@@ -89,6 +89,6 @@ Developer and operator commands are in the [deployment guide](DEPLOYMENT.md). Do
 - [x] Exercise pinned UI discovery/login/refresh with existing bundles and retain exact blockers.
 - [ ] Verify remaining legacy wire differences and first-party UI integration against the documented discovery and capability contract.
 - [ ] Complete Phase 5 membership administration, distributed certificate management and cross-node workflow parity.
-- [ ] Verify Auth0 federation against a live tenant. Close the roadmap gaps for extended FFmpeg live playout and telemetry, and encrypted SRT interoperability with the supported Linux production FFmpeg build. Native Windows encrypted SRT playback is unsupported and outside release acceptance.
+- [ ] Verify Auth0 federation against a live tenant. Close the roadmap gaps for error-frame encoding and extended media telemetry. Verify MediaMTX encrypted SRT interoperability with the published Linux production FFmpeg image. Native Windows encrypted SRT playback is unsupported and outside release acceptance.
 - [ ] Validate the 24-hour and 72-hour workloads, real-provider S3, physical GPU and multi-host deployment on representative infrastructure.
 - [ ] Verify protected registry promotion and obtain explicit approval for a first stable release.

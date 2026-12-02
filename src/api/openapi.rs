@@ -539,9 +539,46 @@ fn media_paths(spec: &mut Value) {
                 }
             }
             if path.contains("/playout/") {
-                operation["description"] =
-                    json!("Requires the Restreamer FFmpeg control extension");
+                operation["description"] = json!(
+                    "Requires the live playout input in Castvane FFmpeg and enablement in Core."
+                );
                 operation["responses"]["501"] = error();
+                if path.ends_with("/status") {
+                    operation["responses"]["200"]["content"] = schema_content("PlayoutStatus");
+                } else if path.contains("/keyframe/") {
+                    operation["responses"]["200"]["content"] = json!({
+                        "image/jpeg":{"schema":{"type":"string","format":"binary"}},
+                        "image/png":{"schema":{"type":"string","format":"binary"}}
+                    });
+                } else if path.ends_with("/reopen") {
+                    operation["description"] = json!(
+                        "Reopen the active input. Requires a writable API and administrator authorization."
+                    );
+                    operation["responses"]["200"]["content"] =
+                        json!({"text/plain":{"schema":{"const":"OK"}}});
+                    operation["responses"]["405"] = error();
+                } else if path.ends_with("/stream") {
+                    operation["description"] = json!(
+                        "Switch to a compatible source without restarting the process. Requires a writable API and administrator authorization."
+                    );
+                    operation["requestBody"] = json!({"required":true,"content":{"text/plain":{
+                        "schema":{"type":"string","maxLength":2048},"example":"https://media.example.net/live/index.m3u8"
+                    }}});
+                    if let Some(responses) = operation["responses"].as_object_mut() {
+                        responses.remove("200");
+                    }
+                    operation["responses"]["204"] =
+                        json!({"description":"Source switch acknowledged"});
+                    for code in ["405", "409", "413"] {
+                        operation["responses"][code] = error();
+                    }
+                } else {
+                    operation["description"] =
+                        json!("Image-based error-frame encoding is unavailable.");
+                    if let Some(responses) = operation["responses"].as_object_mut() {
+                        responses.remove("200");
+                    }
+                }
             }
             if !body.is_empty() {
                 let content = if body == "binary" {
@@ -555,6 +592,18 @@ fn media_paths(spec: &mut Value) {
         }
     }
     let schemas = &mut spec["components"]["schemas"];
+    schemas["PlayoutStatus"] = json!({"type":"object","required":["id","url","input","output","swap"],
+        "properties":{"id":{"type":"string"},"url":{"type":"string"},"stream":{"type":"integer"},
+            "queue":{"type":"integer"},"aqueue":{"type":"integer"},"dup":{"type":"integer"},
+            "drop":{"type":"integer"},"enc":{"type":"integer"},"looping":{"type":"boolean"},
+            "duplicating":{"type":"boolean"},"gop":{"type":"string"},"debug":{"type":"object"},
+            "input":{"$ref":"#/components/schemas/PlayoutCounters"},
+            "output":{"$ref":"#/components/schemas/PlayoutCounters"},
+            "swap":{"type":"object","properties":{"url":{"type":"string"},"status":{"type":"string"},
+                "lasturl":{"type":"string"},"lasterror":{"type":"string"}}}}});
+    schemas["PlayoutCounters"] = json!({"type":"object","required":["state","packet","time","size_kb"],
+        "properties":{"state":{"enum":["running","idle"]},"packet":{"type":"integer"},
+            "time":{"type":"integer"},"size_kb":{"type":"integer"}}});
     schemas["Paths"] = json!({"type":"array","items":{"type":"string"}});
     schemas["StorageMounts"] = json!({"type":"array","items":{"type":"object","required":["name","type","mount"],
         "properties":{"name":{"type":"string"},"type":{"type":"string"},"mount":{"type":"string"},

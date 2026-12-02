@@ -995,7 +995,8 @@ async fn patched_ffmpeg_progress_updates_state_without_logging_wire_records() {
     let binary = std::env::var("PHASE2_PATCHED_FFMPEG_BINARY").unwrap_or_else(|_| {
         mock(
             &fixture,
-            r#"printf '%s\n' 'ffmpeg.inputs:[{"url":"rtmp://user:fixture-secret@localhost/source"}]' >&2
+            r#"printf '%s\n' 'ffmpeg.inputs:[{"url":"rtmp://user:fixture-secret@localhost/source","index":0,"stream":0,"format":"lavfi","type":"video","codec":"rawvideo","width":64,"height":64,"pix_fmt":"yuv420p"}]' >&2
+printf '%s\n' 'ffmpeg.outputs:[{"index":0,"stream":0,"format":"null","type":"video","codec":"mpeg2video","coder":"mpeg2video","profile":4,"width":64,"height":64}]' >&2
 printf '%s\n' 'ffmpeg.progress:{"time":"0h0m0.25s","frame":3,"packet":4,"size_bytes":2048,"outputs":[{"index":0,"stream":0,"frame":3,"packet":4,"size_bytes":2048}]}' >&2
 echo 'ordinary FFmpeg log line' >&2
 sleep 30"#,
@@ -1016,6 +1017,13 @@ sleep 30"#,
         .await;
     let progress = &state["progress"];
     assert!(progress["time"].as_f64().unwrap() > 0.0);
+    if binary.as_str() == fixture.to_str().unwrap() {
+        assert_eq!(progress["inputs"][0]["codec"], "rawvideo");
+        assert_eq!(progress["inputs"][0]["pix_fmt"], "yuv420p");
+        assert_eq!(progress["outputs"][0]["format"], "null");
+        assert_eq!(progress["outputs"][0]["profile"], 4);
+        assert_eq!(progress["outputs"][0]["width"], 64);
+    }
     assert_eq!(progress["outputs"][0]["id"], "end");
     assert!(progress["outputs"][0]["packet"].as_u64().unwrap() > 0);
     server.order("jsonstats", "stop").await;

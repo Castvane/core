@@ -1114,6 +1114,142 @@ async fn extended_ffmpeg_playout_reports_unavailable_operations() {
 }
 
 #[tokio::test]
+#[ignore = "requires Castvane FFmpeg 9.1 with the playout patch"]
+async fn castvane_ffmpeg_playout_switches_sources_without_restarting() {
+    let dir = TempDir::new().unwrap();
+    let ffmpeg = std::env::var("CASTVANE_TEST_FFMPEG").unwrap();
+    let ffprobe = std::env::var("CASTVANE_TEST_FFPROBE").unwrap();
+    let fixture = Fixture::open(
+        &dir,
+        &[
+            ("CORE_FFMPEG_BINARY", &ffmpeg),
+            ("CORE_FFPROBE_BINARY", &ffprobe),
+            ("CORE_PLAYOUT_ENABLE", "true"),
+        ],
+    )
+    .await;
+    for (name, pattern) in [
+        ("first.ts", "testsrc2=s=96x64:r=10"),
+        ("second.ts", "color=blue:s=96x64:r=10"),
+        ("other.ts", "testsrc2=s=128x64:r=10"),
+    ] {
+        assert!(
+            tokio::process::Command::new(&ffmpeg)
+                .current_dir(dir.path())
+                .args([
+                    "-hide_banner",
+                    "-loglevel",
+                    "error",
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    pattern,
+                    "-t",
+                    "3",
+                    "-threads",
+                    "1",
+                    "-c:v",
+                    "mpeg2video",
+                    "-bf",
+                    "0",
+                    "-g",
+                    "5",
+                    "-f",
+                    "mpegts",
+                    name
+                ])
+                .output()
+                .await
+                .unwrap()
+                .status
+                .success()
+        );
+    }
+    let discovery = fixture.json(200, "GET", "/api", None).await;
+    assert_eq!(discovery["capabilities"]["playout"], true);
+    let first = dir.path().join("first.ts");
+    let second = dir.path().join("second.ts");
+    let other = dir.path().join("other.ts");
+    fixture.json(200,"POST","/api/v3/process",Some(json!({
+        "id":"live","autostart":true,"input":[{"id":"feed","address":format!("playout:{}",first.display()),"options":["-re"]}],
+        "output":[{"id":"out","address":"-","options":["-c","copy","-f","null"]}]
+    }))).await;
+    let base = "/api/v3/process/live/playout/feed";
+    let status_path = format!("{base}/status");
+    let jpeg_path = format!("{base}/keyframe/preview.jpg");
+    let pong = tokio::time::timeout(Duration::from_secs(8), async {
+        loop {
+            let response = fixture
+                .request("GET", &status_path, &[], Body::empty())
+                .await;
+            if response.status() == 200 {
+                let body = to_bytes(response.into_body(), 8192).await.unwrap();
+                let status: Value = serde_json::from_slice(&body).unwrap();
+                if status["input"]["state"] == "running"
+                    && status["input"]["packet"].as_u64().unwrap_or_default() > 0
+                {
+                    break status;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(pong["input"]["state"], "running");
+    let initial = fixture
+        .json(200, "GET", "/api/v3/process/live/state", None)
+        .await;
+    fixture
+        .expect(
+            409,
+            "PUT",
+            &format!("{base}/stream"),
+            Body::from(other.display().to_string()),
+        )
+        .await;
+    fixture
+        .expect(
+            204,
+            "PUT",
+            &format!("{base}/stream"),
+            Body::from(second.display().to_string()),
+        )
+        .await;
+    let new = fixture.json(200, "GET", &status_path, None).await;
+    assert_eq!(new["url"], second.display().to_string());
+    assert_eq!(new["debug"]["applied"], 2);
+    fixture
+        .expect(405, "HEAD", &format!("{base}/reopen"), Body::empty())
+        .await;
+    fixture
+        .expect(200, "GET", &format!("{base}/reopen"), Body::empty())
+        .await;
+    let (_, jpeg) = fixture.expect(200, "GET", &jpeg_path, Body::empty()).await;
+    assert_eq!(&jpeg[..2], &[0xff, 0xd8]);
+    let (headers, png) = fixture
+        .expect(
+            200,
+            "GET",
+            &format!("{base}/keyframe/frame.png"),
+            Body::empty(),
+        )
+        .await;
+    assert_eq!(headers["content-type"], "image/png");
+    assert_eq!(&png[..8], b"\x89PNG\r\n\x1a\n");
+    let graph = fixture.json(200,"POST","/api/graph/query",Some(json!({
+        "query":r#"{playoutStatus(id:"live",domain:"",input:"feed"){id input { state packet }}}"#
+    }))).await;
+    assert_eq!(graph["data"]["playoutStatus"]["id"], "feed");
+    let final_state = fixture
+        .json(200, "GET", "/api/v3/process/live/state", None)
+        .await;
+    assert_eq!(initial["pid"], final_state["pid"]);
+    assert_eq!(initial["restart_count"], final_state["restart_count"]);
+    fixture.close().await;
+}
+
+#[tokio::test]
 #[ignore = "repeatable measurement, run with --ignored --nocapture"]
 async fn benchmark_http_media() {
     let dir = TempDir::new().unwrap();

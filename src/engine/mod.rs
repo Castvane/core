@@ -2,6 +2,7 @@ mod budget;
 mod command;
 pub(crate) mod executable;
 mod model;
+pub(crate) mod playout;
 mod probe;
 mod progress;
 mod repository;
@@ -153,6 +154,7 @@ pub struct Engine {
     probes: Semaphore,
     events: broadcast::Sender<Event>,
     skills: tokio::sync::Mutex<Option<SkillsCache>>,
+    playout_support: tokio::sync::Mutex<Option<(Arc<Options>, bool)>>,
 }
 
 struct SkillsCache {
@@ -204,6 +206,7 @@ impl Engine {
             probes: Semaphore::new(4),
             events,
             skills: tokio::sync::Mutex::new(None),
+            playout_support: tokio::sync::Mutex::new(None),
         });
         let mut graph = engine.graph.write().await;
         for job in jobs {
@@ -283,6 +286,108 @@ impl Engine {
             .clone()
             .try_acquire_owned()
             .map_err(|_| Error::Unavailable("process mutation capacity reached"))
+    }
+
+    pub async fn playout_available(&self) -> bool {
+        let options = self.options.borrow().clone();
+        if !options.playout_enabled {
+            return false;
+        }
+        let mut cached = self.playout_support.lock().await;
+        if let Some((previous, supported)) = &*cached
+            && Arc::ptr_eq(previous, &options)
+        {
+            return *supported;
+        }
+        let supported = executable::capture(
+            &options.ffmpeg,
+            &[
+                "-hide_banner".into(),
+                "-h".into(),
+                "demuxer=castvane_playout".into(),
+            ],
+            std::time::Duration::from_secs(2),
+            options.launcher.as_deref(),
+        )
+        .await
+        .is_ok_and(|response| response.success && response.stdout.contains("playout_control"));
+        *cached = Some((options, supported));
+        supported
+    }
+
+    pub async fn playout(
+        &self,
+        entry: &Entry,
+        input: &str,
+    ) -> Result<Arc<playout::Playout>, Error> {
+        if !entry
+            .job()
+            .config
+            .inputs
+            .iter()
+            .any(|item| item.id == input && item.address.starts_with("playout:"))
+        {
+            return Err(Error::Missing("playout input not found"));
+        }
+        lock(&entry.runtime)
+            .playout
+            .clone()
+            .ok_or(Error::Unavailable("playout input is not running"))
+    }
+
+    pub fn validate_playout_source(&self, address: &str) -> Result<(), Error> {
+        self.options.borrow().validate_playout_source(address)
+    }
+
+    pub async fn playout_image(
+        &self,
+        control: &playout::Playout,
+        input: &str,
+        png: bool,
+    ) -> Result<Vec<u8>, Error> {
+        let _permit = self
+            .probes
+            .try_acquire()
+            .map_err(|_| Error::Unavailable("media diagnostic capacity reached"))?;
+        let options = self.options.borrow().clone();
+        let path = control.keyframe_path(input).await?;
+        let argv = [
+            "-hide_banner",
+            "-nostdin",
+            "-v",
+            "error",
+            "-protocol_whitelist",
+            "file",
+            "-i",
+            path.to_str().ok_or(Error::Internal)?,
+            "-map",
+            "0:v:0",
+            "-frames:v",
+            "1",
+            "-filter_threads",
+            "1",
+            "-threads",
+            "1",
+            "-vf",
+            "scale=w='min(iw,1280)':h=-1",
+            "-c:v",
+            if png { "png" } else { "mjpeg" },
+            "-f",
+            "image2pipe",
+            "pipe:1",
+        ]
+        .map(str::to_owned);
+        let (success, bytes, _) = executable::capture_bytes(
+            &options.ffmpeg,
+            &argv,
+            std::time::Duration::from_secs(4),
+            options.launcher.as_deref(),
+        )
+        .await?;
+        if !success || bytes.is_empty() {
+            return Err(Error::Unavailable("playout keyframe could not be decoded"));
+        }
+        Ok(bytes)
     }
 
     pub async fn get(&self, key: &Key) -> Result<Arc<Entry>, Error> {

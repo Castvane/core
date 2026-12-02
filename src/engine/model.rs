@@ -104,9 +104,35 @@ pub struct Progress {
     pub dup: u64,
     pub packet: u64,
     #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub input_formats: Vec<StreamFormat>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub output_formats: Vec<StreamFormat>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
     pub inputs: Vec<StreamProgress>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub outputs: Vec<StreamProgress>,
+}
+
+#[derive(Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct StreamFormat {
+    pub index: usize,
+    pub stream: usize,
+    pub format: String,
+    #[serde(rename = "type")]
+    pub kind: String,
+    pub codec: String,
+    pub coder: String,
+    pub profile: i32,
+    pub level: i32,
+    pub bitrate_kbps: u64,
+    pub pix_fmt: String,
+    pub width: u64,
+    pub height: u64,
+    pub sample_fmt: String,
+    pub sampling_hz: u64,
+    pub layout: String,
+    pub channels: u64,
 }
 
 #[derive(Clone, Default, Serialize, Deserialize)]
@@ -182,6 +208,7 @@ impl Default for Run {
 
 #[derive(Clone, Default)]
 pub struct Runtime {
+    pub playout: Option<std::sync::Arc<super::playout::Playout>>,
     pub execution: Execution,
     pub pid: Option<u32>,
     pub launched: Option<Instant>,

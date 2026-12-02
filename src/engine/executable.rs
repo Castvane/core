@@ -134,6 +134,20 @@ pub async fn capture(
     timeout: Duration,
     launcher: Option<&Path>,
 ) -> Result<Capture, Error> {
+    let (success, stdout, stderr) = capture_bytes(binary, args, timeout, launcher).await?;
+    Ok(Capture {
+        success,
+        stdout: String::from_utf8_lossy(&stdout).into_owned(),
+        stderr: String::from_utf8_lossy(&stderr).into_owned(),
+    })
+}
+
+pub async fn capture_bytes(
+    binary: &Path,
+    args: &[String],
+    timeout: Duration,
+    launcher: Option<&Path>,
+) -> Result<(bool, Vec<u8>, Vec<u8>), Error> {
     let (mut child, mut group) = launch(binary, args, launcher, Stdio::null())
         .map_err(|_| Error::Unavailable("configured media executable could not start"))?;
     let stdout = child.stdout.take().ok_or(Error::Internal)?;
@@ -149,11 +163,7 @@ pub async fn capture(
     match result {
         Ok((status, stdout, stderr)) => {
             let status = status.map_err(|_| Error::Internal)?;
-            Ok(Capture {
-                success: status.success(),
-                stdout: stdout?,
-                stderr: stderr?,
-            })
+            Ok((status.success(), stdout?, stderr?))
         }
         Err(_) => {
             group.kill();
@@ -163,7 +173,7 @@ pub async fn capture(
     }
 }
 
-async fn read(mut stream: impl AsyncRead + Unpin, limit: usize) -> Result<String, Error> {
+async fn read(mut stream: impl AsyncRead + Unpin, limit: usize) -> Result<Vec<u8>, Error> {
     let mut data = Vec::new();
     let mut buffer = [0; 8192];
     let mut overflow = false;
@@ -184,5 +194,5 @@ async fn read(mut stream: impl AsyncRead + Unpin, limit: usize) -> Result<String
     if overflow {
         return Err(Error::Unavailable("media command produced too much output"));
     }
-    Ok(String::from_utf8_lossy(&data).into_owned())
+    Ok(data)
 }

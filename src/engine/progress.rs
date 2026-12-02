@@ -7,7 +7,12 @@ use regex::Regex;
 use serde::Deserialize;
 use tokio::io::{AsyncRead, AsyncReadExt};
 
-use super::{Progress, Runtime, command::Redactor, model::StreamProgress, unix_now};
+use super::{
+    Progress, Runtime,
+    command::Redactor,
+    model::{StreamFormat, StreamProgress},
+    unix_now,
+};
 
 const LOG_LINE_BYTES: usize = 2048;
 const JSON_LINE_BYTES: usize = 32 * 1024;
@@ -142,7 +147,35 @@ fn publish(state: &mut Runtime, heartbeat: &Mutex<Heartbeat>, mut progress: Prog
         lock(heartbeat).0 = Some(Instant::now());
     }
     progress.started = state.progress.started || advanced;
+    progress.input_formats = std::mem::take(&mut state.progress.input_formats);
+    progress.output_formats = std::mem::take(&mut state.progress.output_formats);
     state.progress = progress;
+}
+
+fn stream_formats(payload: &str) -> Option<Vec<StreamFormat>> {
+    let mut formats: Vec<StreamFormat> = serde_json::from_str(payload).ok()?;
+    formats.truncate(STREAMS_PER_DIRECTION);
+    for stream in &mut formats {
+        for value in [
+            &mut stream.format,
+            &mut stream.kind,
+            &mut stream.codec,
+            &mut stream.coder,
+            &mut stream.pix_fmt,
+            &mut stream.sample_fmt,
+            &mut stream.layout,
+        ] {
+            if value.len() > 64
+                || !value.bytes().all(|byte| {
+                    byte.is_ascii_alphanumeric()
+                        || matches!(byte, b' ' | b'+' | b'-' | b'_' | b'.' | b'(' | b')' | b',')
+                })
+            {
+                value.clear();
+            }
+        }
+    }
+    Some(formats)
 }
 
 pub async fn collect_logs(
@@ -160,18 +193,35 @@ pub async fn collect_logs(
             }
             return;
         }
-        // These records can contain raw URLs and filter arguments. Consume
-        // numeric progress only and keep the wire records out of reports.
+        for (prefix, input) in [("ffmpeg.inputs:", true), ("ffmpeg.outputs:", false)] {
+            if let Some(payload) = line.strip_prefix(prefix) {
+                if let Some(formats) = stream_formats(payload) {
+                    let mut state = lock(&state);
+                    let destination = if input {
+                        &mut state.progress.input_formats
+                    } else {
+                        &mut state.progress.output_formats
+                    };
+                    for format in formats {
+                        if let Some(existing) = destination
+                            .iter_mut()
+                            .find(|old| (old.index, old.stream) == (format.index, format.stream))
+                        {
+                            *existing = format;
+                        } else if destination.len() < STREAMS_PER_DIRECTION {
+                            destination.push(format);
+                        }
+                    }
+                }
+                return;
+            }
+        }
+        // Raw filter arguments and HLS URLs stay out of process reports.
         if limit == 0
             || line.len() > LOG_LINE_BYTES
-            || [
-                "ffmpeg.inputs:",
-                "ffmpeg.outputs:",
-                "ffmpeg.mapping:",
-                "hls.streammap:",
-            ]
-            .iter()
-            .any(|prefix| line.starts_with(prefix))
+            || ["ffmpeg.mapping:", "hls.streammap:"]
+                .iter()
+                .any(|prefix| line.starts_with(prefix))
         {
             return;
         }

@@ -404,6 +404,116 @@ async fn private_playlists_scope_tokens_and_count_one_viewer() {
     fixture.close().await;
 }
 
+#[tokio::test]
+async fn managed_playback_tokens_follow_scoped_policy_and_revocation() {
+    const PASSWORD: &str = "media-fixture-password";
+    let dir = TempDir::new().unwrap();
+    let fixture = Fixture::open(
+        &dir,
+        &[
+            ("CORE_STORAGE_PRIVATE", "true"),
+            ("CORE_API_AUTH_PASSWORD", PASSWORD),
+        ],
+    )
+    .await;
+    let login = |name| json!({"username":name,"password":PASSWORD});
+    let admin = fixture
+        .json(200, "POST", "/api/login", Some(login("admin")))
+        .await;
+    let root = format!("Bearer {}", admin["access_token"].as_str().unwrap());
+    std::fs::write(dir.path().join("files/allowed.ts"), b"allowed").unwrap();
+    std::fs::write(dir.path().join("files/private.ts"), b"private").unwrap();
+    let rules = json!([
+        {"domain":"tenant","types":["session"],"resource":"viewer","actions":["write"]},
+        {"domain":"tenant","types":["fs"],"resource":"/disk/allowed.ts","actions":["read"]},
+    ]);
+    let headers = [
+        ("authorization", root.as_str()),
+        ("content-type", "application/json"),
+    ];
+    let account = json!({"name":"viewer","auth":{"api":{"userpass":PASSWORD}},"policies":rules});
+    assert_eq!(
+        fixture
+            .request(
+                "POST",
+                "/api/v3/iam/user",
+                &headers,
+                Body::from(account.to_string())
+            )
+            .await
+            .status(),
+        200
+    );
+    let managed = fixture
+        .json(200, "POST", "/api/login", Some(login("viewer")))
+        .await;
+    let bearer = format!("Bearer {}", managed["access_token"].as_str().unwrap());
+    let sign = [
+        ("authorization", bearer.as_str()),
+        ("content-type", "application/json"),
+    ];
+    let input = json!([{"ttl_sec":120}]).to_string();
+    for path in [
+        "/api/v3/session/token/viewer",
+        "/api/v3/session/token/admin?domain=tenant",
+    ] {
+        assert_eq!(
+            fixture
+                .request("PUT", path, &sign, Body::from(input.clone()))
+                .await
+                .status(),
+            403
+        );
+    }
+    let response = fixture
+        .request(
+            "PUT",
+            "/api/v3/session/token/viewer?domain=tenant",
+            &sign,
+            Body::from(input),
+        )
+        .await;
+    assert_eq!(response.status(), 200);
+    let data: Value =
+        serde_json::from_slice(&to_bytes(response.into_body(), 8192).await.unwrap()).unwrap();
+    let token = data[0]["token"].as_str().unwrap();
+    let allowed = format!("/allowed.ts?token={token}");
+    let private = format!("/private.ts?token={token}");
+    fixture.expect(200, "GET", &allowed, Body::empty()).await;
+    fixture.expect(403, "GET", &private, Body::empty()).await;
+    let policy = "/api/v3/iam/user/viewer/policy";
+    assert_eq!(
+        fixture
+            .request("PUT", policy, &headers, Body::from("[]"))
+            .await
+            .status(),
+        200
+    );
+    fixture.expect(403, "GET", &allowed, Body::empty()).await;
+    assert_eq!(
+        fixture
+            .request("PUT", policy, &headers, Body::from(rules.to_string()))
+            .await
+            .status(),
+        200
+    );
+    fixture.expect(200, "GET", &allowed, Body::empty()).await;
+    assert_eq!(
+        fixture
+            .request(
+                "PUT",
+                "/api/v3/iam/user/viewer/revoke",
+                &headers,
+                Body::empty()
+            )
+            .await
+            .status(),
+        200
+    );
+    fixture.expect(403, "GET", &allowed, Body::empty()).await;
+    fixture.close().await;
+}
+
 async fn generate(dir: &Path, format: &str, name: &str, args: &[&str]) {
     let status = tokio::process::Command::new("ffmpeg")
         .current_dir(dir)

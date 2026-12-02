@@ -1,17 +1,22 @@
-use std::{collections::BTreeMap, convert::Infallible, sync::Arc, time::Duration};
+use std::{collections::BTreeMap, convert::Infallible, pin::Pin, sync::Arc, time::Duration};
 
 use axum::{
-    Json, Router,
+    Extension, Json, Router,
     body::{Body, Bytes, to_bytes},
     extract::{Path, Request, State, rejection::JsonRejection},
     http::{HeaderMap, StatusCode, header},
     response::{IntoResponse, Response},
     routing::{get, post},
 };
+use futures_util::{Stream, StreamExt, stream::SelectAll};
 use regex::{Regex, RegexBuilder};
 use serde::Deserialize;
 use serde_json::{Value, json};
-use tokio::sync::broadcast;
+use tokio::{
+    io::{AsyncBufReadExt, AsyncReadExt, BufReader},
+    sync::{Semaphore, broadcast},
+};
+use tokio_util::io::StreamReader;
 
 use super::{ApiError, check_network, identify, peer, read_settings};
 use crate::{
@@ -424,6 +429,8 @@ struct LogFilter {
     message: Option<Regex>,
     level: Option<Regex>,
     requires_data: bool,
+    core_id: Option<Regex>,
+    caller: Option<Regex>,
 }
 
 impl Filters {
@@ -530,14 +537,17 @@ async fn log_events(State(app): State<Arc<App>>, request: Request) -> Result<Res
         .and_then(|v| v.to_str().ok())
         .is_some_and(|accept| accept.contains("application/x-json-stream"));
     let audience = Audience::from_request(app, &request);
+    let filters = log_filters(request.into_body()).await?;
+    events(audience, StreamKind::Log, None, None, filters, sse)
+}
+
+async fn log_filters(body: Body) -> Result<Filters, ApiError> {
     let mut filters = BTreeMap::new();
-    for filter in get_filters(request.into_body()).await? {
+    for filter in get_filters(body).await? {
         if filter.event.len() > 128 || filter.data.len() > 16 {
             return Err(ApiError::bad_request("invalid event filter"));
         }
         // Local records have no caller, cluster ID or arbitrary tracing fields.
-        event_regex(&filter.caller)?;
-        event_regex(&filter.core_id)?;
         for pattern in filter.data.values() {
             event_regex(pattern)?;
         }
@@ -547,17 +557,12 @@ async fn log_events(State(app): State<Arc<App>>, request: Request) -> Result<Res
                 message: event_regex(&filter.message)?,
                 level: event_regex(&filter.level)?,
                 requires_data: !filter.data.is_empty(),
+                core_id: event_regex(&filter.core_id)?,
+                caller: event_regex(&filter.caller)?,
             },
         );
     }
-    events(
-        audience,
-        StreamKind::Log,
-        None,
-        None,
-        Filters::Log(filters),
-        sse,
-    )
+    Ok(Filters::Log(filters))
 }
 
 async fn process_events(
@@ -565,7 +570,12 @@ async fn process_events(
     request: Request,
 ) -> Result<Response, ApiError> {
     let audience = Audience::from_request(app, &request);
-    let filters = get_filters(request.into_body())
+    let filters = process_filters(request.into_body()).await?;
+    events(audience, StreamKind::Process, None, None, filters, false)
+}
+
+async fn process_filters(body: Body) -> Result<Filters, ApiError> {
+    let filters = get_filters(body)
         .await?
         .into_iter()
         .map(|filter| {
@@ -577,14 +587,7 @@ async fn process_events(
             ])
         })
         .collect::<Result<Vec<_>, ApiError>>()?;
-    events(
-        audience,
-        StreamKind::Process,
-        None,
-        None,
-        Filters::Process(filters),
-        false,
-    )
+    Ok(Filters::Process(filters))
 }
 
 async fn media_events(
@@ -688,6 +691,274 @@ fn events(
                     };
                     let wire = if sse { format!("event: {}\ndata: {value}\n\n", event.category) } else {format!("{value}\n")};
                     yield Ok(Bytes::from(wire));
+                }
+            }
+        }
+    });
+    let mime = if sse {
+        "text/event-stream; charset=utf-8"
+    } else {
+        "application/x-json-stream; charset=utf-8"
+    };
+    Ok((
+        [
+            (header::CONTENT_TYPE, mime),
+            (header::CACHE_CONTROL, "no-store"),
+            (header::CONNECTION, "close"),
+        ],
+        body,
+    )
+        .into_response())
+}
+
+const MAX_EVENT_LINE: usize = 16 * 1024;
+type EventStream = Pin<Box<dyn Stream<Item = Value> + Send>>;
+
+fn event_value(kind: StreamKind, event: &Event, core_id: &str) -> Option<Value> {
+    let mut value = match kind {
+        StreamKind::Log if event.progress.is_none() => log_entry(event),
+        StreamKind::Process if event.category == "process" => process_entry(event),
+        _ => return None,
+    };
+    value["core_id"] = json!(core_id);
+    Some(value)
+}
+
+fn local_events(
+    operations: &crate::ops::Operations,
+    kind: StreamKind,
+    core: String,
+) -> EventStream {
+    let mut receiver = operations.bus.subscribe();
+    Box::pin(async_stream::stream! {
+        while let Ok(event) = receiver.recv().await {
+            if let Some(value) = event_value(kind, &event, &core) {
+                yield value;
+            }
+        }
+    })
+}
+
+pub(crate) fn peer_event_routes(
+    raft: crate::cluster::Raft,
+    worker: crate::cluster::diagnostics::Worker,
+) -> Router {
+    let slots = Arc::new(Semaphore::new(4));
+    Router::new().route(
+        "/events/{kind}",
+        get(
+            move |Extension(peer): Extension<u64>, Path(kind): Path<String>| {
+                let raft = raft.clone();
+                let worker = worker.clone();
+                let slots = slots.clone();
+                async move {
+                    if raft.current_leader().await != Some(peer) {
+                        return Err(ApiError::forbidden("the current leader is required"));
+                    }
+                    let kind = match kind.as_str() {
+                        "log" => StreamKind::Log,
+                        "process" => StreamKind::Process,
+                        _ => return Err(ApiError::not_found()),
+                    };
+                    let permit = slots.try_acquire_owned().map_err(|_| {
+                        ApiError::Http(
+                            StatusCode::SERVICE_UNAVAILABLE,
+                            "cluster event stream capacity reached",
+                        )
+                    })?;
+                    let mut source = local_events(&worker.ops, kind, worker.core_id);
+                    let stop = worker.ops.stop.clone();
+                    let body = Body::from_stream(async_stream::stream! {
+                        let _permit = permit;
+                        let mut heartbeat = tokio::time::interval(Duration::from_secs(5));
+                        let deadline = tokio::time::sleep(Duration::from_secs(300));
+                        tokio::pin!(deadline);
+                        loop {
+                            tokio::select! {
+                                _ = stop.cancelled() => break,
+                                _ = &mut deadline => break,
+                                _ = heartbeat.tick() => {
+                                    if raft.current_leader().await != Some(peer) { break; }
+                                    yield Ok::<_, Infallible>(Bytes::from_static(b"\n"));
+                                }
+                                value = source.next() => {
+                                    let Some(value) = value else { break; };
+                                    let line = format!("{value}\n");
+                                    if line.len() <= MAX_EVENT_LINE {
+                                        yield Ok(Bytes::from(line));
+                                    }
+                                }
+                            }
+                        }
+                    });
+                    Ok(([(header::CONTENT_TYPE, "application/x-json-stream")], body))
+                }
+            },
+        ),
+    )
+}
+
+fn peer_events(node: u64, request: reqwest::RequestBuilder) -> EventStream {
+    Box::pin(async_stream::stream! {
+        let Ok(Ok(response)) = tokio::time::timeout(Duration::from_secs(2), request.send()).await else { return; };
+        let Ok(response) = response.error_for_status() else { return; };
+        let source = response.bytes_stream().map(|value| value.map_err(std::io::Error::other));
+        let mut reader = BufReader::new(StreamReader::new(source));
+        let mut buffer = Vec::new();
+        while let Ok(size) = (&mut reader).take((MAX_EVENT_LINE + 1) as u64).read_until(b'\n', &mut buffer).await {
+            if size == 0 || size > MAX_EVENT_LINE { break; }
+            if let Ok(mut value @ Value::Object(_)) = serde_json::from_slice::<Value>(&buffer) {
+                value["node_id"] = json!(node.to_string());
+                yield value;
+            }
+            buffer.clear();
+        }
+    })
+}
+
+fn wire_text<'a>(value: &'a Value, field: &str) -> &'a str {
+    value[field].as_str().unwrap_or_default()
+}
+
+impl Filters {
+    fn matches_cluster(&self, value: &Value) -> bool {
+        match self {
+            Self::Log(filters) => {
+                filters.is_empty()
+                    || filters
+                        .get(wire_text(value, "event"))
+                        .is_some_and(|filter| {
+                            !filter.requires_data
+                                && [
+                                    &filter.message,
+                                    &filter.level,
+                                    &filter.core_id,
+                                    &filter.caller,
+                                ]
+                                .into_iter()
+                                .zip(["message", "level", "core_id", "caller"])
+                                .all(|(pattern, field)| {
+                                    pattern
+                                        .as_ref()
+                                        .is_none_or(|re| re.is_match(wire_text(value, field)))
+                                })
+                        })
+            }
+            Self::Process(filters) => {
+                filters.is_empty()
+                    || filters.iter().any(|filter| {
+                        filter.iter().zip(["pid", "domain", "type", "core_id"]).all(
+                            |(pattern, field)| {
+                                pattern
+                                    .as_ref()
+                                    .is_none_or(|re| re.is_match(wire_text(value, field)))
+                            },
+                        )
+                    })
+            }
+            Self::Media => false,
+        }
+    }
+}
+
+pub(super) async fn cluster_log_events(
+    State(app): State<Arc<App>>,
+    request: Request,
+) -> Result<Response, ApiError> {
+    let sse = !request
+        .headers()
+        .get(header::ACCEPT)
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(|accept| accept.contains("application/x-json-stream"));
+    let audience = Audience::from_request(app, &request);
+    cluster_events(
+        audience,
+        StreamKind::Log,
+        log_filters(request.into_body()).await?,
+        sse,
+    )
+    .await
+}
+
+pub(super) async fn cluster_process_events(
+    State(app): State<Arc<App>>,
+    request: Request,
+) -> Result<Response, ApiError> {
+    let audience = Audience::from_request(app, &request);
+    cluster_events(
+        audience,
+        StreamKind::Process,
+        process_filters(request.into_body()).await?,
+        false,
+    )
+    .await
+}
+
+async fn cluster_events(
+    audience: Audience,
+    kind: StreamKind,
+    filters: Filters,
+    sse: bool,
+) -> Result<Response, ApiError> {
+    let app = &audience.app;
+    let cluster = app.cluster.as_ref().ok_or_else(ApiError::not_found)?;
+    let source_kind = match kind {
+        StreamKind::Log => "log",
+        StreamKind::Process => "process",
+        StreamKind::Media => return Err(ApiError::not_found()),
+    };
+    let permit = app
+        .ops
+        .cluster_streams
+        .clone()
+        .try_acquire_owned()
+        .map_err(|_| {
+            ApiError::Http(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "event stream capacity reached",
+            )
+        })?;
+    let mut sources = SelectAll::new();
+    for (node, request) in cluster.event_sources(source_kind).await? {
+        sources.push(peer_events(node, request));
+    }
+    let id = cluster.id;
+    let id_text = id.to_string();
+    let core_id = read_settings(app).await?.1.id;
+    let local = local_events(&app.ops, kind, core_id).map(move |mut value| {
+        value["node_id"] = json!(id_text);
+        value
+    });
+    sources.push(Box::pin(local));
+    let stop = app.ops.stop.clone();
+    let cluster = cluster.clone();
+    let body = Body::from_stream(async_stream::stream! {
+        let _permit = permit;
+        let mut heartbeat = tokio::time::interval(Duration::from_secs(5));
+        let deadline = tokio::time::sleep(Duration::from_secs(300));
+        tokio::pin!(deadline);
+        loop {
+            tokio::select! {
+                _ = stop.cancelled() => break,
+                _ = &mut deadline => break,
+                _ = heartbeat.tick() => {
+                    if cluster.quorum().await.is_err()
+                        || !tokio::time::timeout(Duration::from_secs(2), audience.authorized())
+                            .await.is_ok_and(|result| result.unwrap_or(false))
+                    { break; }
+                    let message = match kind {
+                        StreamKind::Log if sse => ":keepalive\n\n",
+                        StreamKind::Log => "{\"event\":\"keepalive\"}\n",
+                        _ => "{\"type\":\"keepalive\"}\n",
+                    };
+                    yield Ok::<_, Infallible>(Bytes::from_static(message.as_bytes()));
+                }
+                event = sources.next() => {
+                    let Some(event) = event else { break; };
+                    if !filters.matches_cluster(&event) { continue; }
+                    let line = if sse {format!("event: {}\ndata: {event}\n\n", wire_text(&event, "event"))}
+                        else {format!("{event}\n")};
+                    yield Ok(Bytes::from(line));
                 }
             }
         }

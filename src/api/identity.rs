@@ -23,6 +23,7 @@ type Reply = Result<Json<Value>, ApiError>;
 
 pub fn routes() -> Router<Arc<App>> {
     Router::new()
+        .route("/iam/me", get(current))
         .route("/iam/user", get(list).post(add))
         .route("/iam/user/{name}", get(get_user).put(update).delete(remove))
         .route("/iam/user/{name}/policy", put(policies))
@@ -32,8 +33,8 @@ pub fn routes() -> Router<Arc<App>> {
 
 #[derive(Default, Deserialize)]
 #[serde(default)]
-struct Scope {
-    domain: String,
+pub(super) struct Scope {
+    pub(super) domain: String,
 }
 
 impl<S: Send + Sync> FromRequestParts<S> for Scope {
@@ -52,7 +53,7 @@ impl<S: Send + Sync> FromRequestParts<S> for Scope {
 
 #[derive(Default, Deserialize)]
 #[serde(default)]
-struct Change {
+pub(super) struct Change {
     name: Option<String>,
     alias: Option<String>,
     superuser: Option<bool>,
@@ -96,11 +97,45 @@ pub(super) fn scrubbed(
     })
 }
 
+async fn current(State(app): State<Arc<App>>, Extension(actor): Extension<Identity>) -> Reply {
+    if let Some(name) = actor.name() {
+        let (account, rules) = if let Some(cluster) = &app.cluster {
+            let item = cluster
+                .identity(name)
+                .await?
+                .ok_or_else(super::invalid_token)?;
+            (item.account, item.rules)
+        } else {
+            let account = app.iam.get(name).await?.ok_or_else(super::invalid_token)?;
+            (account, app.iam.rules(name).await?)
+        };
+        let Identity::Managed(principal) = &actor else {
+            return Err(super::invalid_token());
+        };
+        if !account.active || account.generation != principal.generation {
+            return Err(super::invalid_token());
+        }
+        Ok(Json(scrubbed(name, Some(&account), rules, false)))
+    } else {
+        require_admin(&actor)?;
+        let (_, settings) = read_settings(&app).await?;
+        Ok(Json(scrubbed(
+            &settings.api.auth.username,
+            None,
+            Vec::new(),
+            true,
+        )))
+    }
+}
+
 async fn list(
     State(app): State<Arc<App>>,
     Extension(actor): Extension<Identity>,
     scope: Scope,
 ) -> Reply {
+    if app.cluster.is_some() {
+        return super::cluster::iam::users(State(app), Extension(actor), scope).await;
+    }
     let (record, settings) = read_settings(&app).await?;
     let mut entries = Vec::new();
     if record.password_hash.is_some()
@@ -130,6 +165,10 @@ async fn get_user(
     Path(name): Path<String>,
     scope: Scope,
 ) -> Reply {
+    if app.cluster.is_some() {
+        return super::cluster::iam::user_get(State(app), Extension(actor), Path(name), scope)
+            .await;
+    }
     if !actor.allows(&scope.domain, "iam", &name, "read") {
         return Err(ApiError::forbidden("access denied"));
     }
@@ -155,10 +194,17 @@ async fn user_view(
     scope: &Scope,
     account: &Account,
 ) -> Result<Value, ApiError> {
-    let rules = app
-        .iam
-        .rules(&account.name)
-        .await?
+    let rules = app.iam.rules(&account.name).await?;
+    Ok(scoped_view(actor, scope, account, rules))
+}
+
+pub(super) fn scoped_view(
+    actor: &Identity,
+    scope: &Scope,
+    account: &Account,
+    rules: Vec<Rule>,
+) -> Value {
+    let rules = rules
         .into_iter()
         .filter(|rule| {
             actor.administrator()
@@ -167,15 +213,10 @@ async fn user_view(
         .collect();
     let details = actor.name() == Some(account.name.as_str())
         || actor.allows(&scope.domain, "iam", &account.name, "write");
-    Ok(scrubbed(
-        &account.name,
-        details.then_some(account),
-        rules,
-        false,
-    ))
+    scrubbed(&account.name, details.then_some(account), rules, false)
 }
 
-fn require_write(actor: &Identity, scope: &Scope, name: &str) -> Result<(), ApiError> {
+pub(super) fn require_write(actor: &Identity, scope: &Scope, name: &str) -> Result<(), ApiError> {
     if actor.allows(&scope.domain, "iam", name, "write") {
         Ok(())
     } else {
@@ -183,7 +224,7 @@ fn require_write(actor: &Identity, scope: &Scope, name: &str) -> Result<(), ApiE
     }
 }
 
-fn check_delegation(
+pub(super) fn check_delegation(
     actor: &Identity,
     name: &str,
     administrator: bool,
@@ -192,6 +233,9 @@ fn check_delegation(
     if actor.administrator() {
         return Ok(());
     }
+    let Identity::Managed(principal) = actor else {
+        return Err(ApiError::forbidden("access denied"));
+    };
     // A delegate who can reset credentials can act as this identity. Check
     // both previous and proposed grants, including rules on other domains.
     if administrator
@@ -199,13 +243,11 @@ fn check_delegation(
             rule.domain == "*"
                 || !actor.allows(&rule.domain, "iam", name, "write")
                 || (rule.effect == Effect::Allow
-                    && (rule.resource.contains(['*', '?', '[', ']'])
-                        || rule.actions.iter().any(|action| action == "any")
-                        || !rule.types.iter().all(|kind| {
-                            rule.actions.iter().all(|action| {
-                                actor.allows(&rule.domain, kind, &rule.resource, action)
-                            })
-                        })))
+                    && !rule.types.iter().all(|kind| {
+                        rule.actions.iter().all(|action| {
+                            principal.permits_delegation(&rule.domain, kind, &rule.resource, action)
+                        })
+                    }))
         })
     {
         return Err(ApiError::forbidden(
@@ -223,7 +265,7 @@ fn require_admin(actor: &Identity) -> Result<(), ApiError> {
     }
 }
 
-fn check_rules(rules: &mut [Rule]) -> Result<(), ApiError> {
+pub(super) fn check_rules(rules: &mut [Rule]) -> Result<(), ApiError> {
     if rules.len() > 64 {
         return Err(ApiError::bad_request("too many policies"));
     }
@@ -257,13 +299,12 @@ async fn change(
     actor: &Identity,
     scope: &Scope,
     previous: Option<String>,
-    mut change: Change,
+    change: Change,
 ) -> Reply {
-    let name = change
-        .name
-        .take()
-        .or_else(|| previous.clone())
-        .unwrap_or_default();
+    if app.cluster.is_some() {
+        return super::cluster::iam::change_user(app, actor, scope, previous, change).await;
+    }
+    let name = change.name_for(previous.as_deref());
     require_write(actor, scope, &name)?;
     if let Some(previous) = &previous {
         require_write(actor, scope, previous)?;
@@ -279,79 +320,18 @@ async fn change(
             "bootstrap administrator is managed through configuration",
         ));
     }
-    if change
-        .alias
-        .as_ref()
-        .is_some_and(|alias| alias.len() > 128 || alias.chars().any(char::is_control))
-    {
-        return Err(ApiError::bad_request("invalid identity alias"));
-    }
-    let password = Zeroizing::new(change.auth.api.userpass);
-    if !password.is_empty() || previous.is_none() {
-        validate_password(&password)
-            .map_err(|_| ApiError::bad_request("password requires 12–1024 bytes"))?;
-    }
-    let now = crate::engine::unix_now();
-    let old = if let Some(previous) = previous.as_ref() {
-        Some(
-            app.iam
-                .get(previous)
-                .await?
-                .ok_or_else(ApiError::not_found)?,
-        )
+    let old = if let Some(previous) = &previous {
+        let account = app
+            .iam
+            .get(previous)
+            .await?
+            .ok_or_else(ApiError::not_found)?;
+        let rules = app.iam.rules(previous).await?;
+        Some((account, rules))
     } else {
         None
     };
-    let old_rules = if let Some(previous) = &old {
-        let rules = app.iam.rules(&previous.name).await?;
-        check_delegation(actor, &previous.name, previous.administrator, &rules)?;
-        rules
-    } else {
-        Vec::new()
-    };
-    let mut rules = change.policies.unwrap_or(old_rules);
-    check_rules(&mut rules)?;
-    check_delegation(actor, &name, change.superuser == Some(true), &rules)?;
-    let previous_generation = old.as_ref().map(|row| row.generation.clone());
-    let invalidate = !password.is_empty()
-        || previous.as_ref().is_none_or(|previous| previous != &name)
-        || change
-            .active
-            .zip(old.as_ref())
-            .is_some_and(|(active, old)| active != old.active)
-        || change
-            .superuser
-            .zip(old.as_ref())
-            .is_some_and(|(admin, old)| admin != old.administrator);
-    let hash = if password.is_empty() {
-        old.as_ref()
-            .ok_or_else(ApiError::not_found)?
-            .password_hash
-            .clone()
-    } else {
-        hash_password(password).await.map_err(ApiError::Internal)?
-    };
-    let account = Account {
-        name: name.clone(),
-        alias: change
-            .alias
-            .or_else(|| old.as_ref().map(|row| row.alias.clone()))
-            .unwrap_or_default(),
-        administrator: change
-            .superuser
-            .or_else(|| old.as_ref().map(|row| row.administrator))
-            .unwrap_or(false),
-        active: change
-            .active
-            .or_else(|| old.as_ref().map(|row| row.active))
-            .unwrap_or(true),
-        password_hash: hash,
-        generation: previous_generation
-            .filter(|_| !invalidate)
-            .unwrap_or_else(|| Uuid::new_v4().to_string()),
-        created_at: old.map_or(now, |row| row.created_at),
-        updated_at: now,
-    };
+    let (account, rules) = prepare_account(actor, name.clone(), change, old).await?;
     let mut tx = app.store.write().await?;
     if let Some(previous) = previous.as_deref()
         && !(account.administrator && account.active)
@@ -406,12 +386,95 @@ async fn change(
     Ok(Json(scrubbed(&name, Some(&account), rules, false)))
 }
 
+impl Change {
+    pub(super) fn name_for(&self, previous: Option<&str>) -> String {
+        self.name
+            .as_deref()
+            .or(previous)
+            .unwrap_or_default()
+            .to_owned()
+    }
+}
+
+pub(super) async fn prepare_account(
+    actor: &Identity,
+    name: String,
+    change: Change,
+    old: Option<(Account, Vec<Rule>)>,
+) -> Result<(Account, Vec<Rule>), ApiError> {
+    if change
+        .alias
+        .as_ref()
+        .is_some_and(|alias| alias.len() > 128 || alias.chars().any(char::is_control))
+    {
+        return Err(ApiError::bad_request("invalid identity alias"));
+    }
+    let password = Zeroizing::new(change.auth.api.userpass);
+    if !password.is_empty() || old.is_none() {
+        validate_password(&password)
+            .map_err(|_| ApiError::bad_request("password requires 12–1024 bytes"))?;
+    }
+    let now = crate::engine::unix_now();
+    let (old, old_rules) = old.map_or((None, Vec::new()), |(old, rules)| (Some(old), rules));
+    if let Some(previous) = &old {
+        check_delegation(actor, &previous.name, previous.administrator, &old_rules)?;
+    }
+    let mut rules = change.policies.unwrap_or(old_rules);
+    check_rules(&mut rules)?;
+    check_delegation(actor, &name, change.superuser == Some(true), &rules)?;
+    let previous_generation = old.as_ref().map(|row| row.generation.clone());
+    let invalidate = !password.is_empty()
+        || old.as_ref().is_none_or(|previous| previous.name != name)
+        || change
+            .active
+            .zip(old.as_ref())
+            .is_some_and(|(active, old)| active != old.active)
+        || change
+            .superuser
+            .zip(old.as_ref())
+            .is_some_and(|(admin, old)| admin != old.administrator);
+    let hash = if password.is_empty() {
+        old.as_ref()
+            .ok_or_else(ApiError::not_found)?
+            .password_hash
+            .clone()
+    } else {
+        hash_password(password).await.map_err(ApiError::Internal)?
+    };
+    let account = Account {
+        name: name.clone(),
+        alias: change
+            .alias
+            .or_else(|| old.as_ref().map(|row| row.alias.clone()))
+            .unwrap_or_default(),
+        administrator: change
+            .superuser
+            .or_else(|| old.as_ref().map(|row| row.administrator))
+            .unwrap_or(false),
+        active: change
+            .active
+            .or_else(|| old.as_ref().map(|row| row.active))
+            .unwrap_or(true),
+        password_hash: hash,
+        generation: previous_generation
+            .filter(|_| !invalidate)
+            .unwrap_or_else(|| Uuid::new_v4().to_string()),
+        created_at: old.map_or(now, |row| row.created_at),
+        updated_at: now,
+    };
+    Ok((account, rules))
+}
+
 async fn remove(
     State(app): State<Arc<App>>,
     Extension(actor): Extension<Identity>,
     Path(name): Path<String>,
     scope: Scope,
 ) -> Reply {
+    if app.cluster.is_some() {
+        return super::cluster::iam::user_remove(State(app), Extension(actor), Path(name), scope)
+            .await;
+    }
     require_write(&actor, &scope, &name)?;
     if name == read_settings(&app).await?.1.api.auth.username {
         return Err(ApiError::forbidden(
@@ -451,6 +514,9 @@ async fn revoke(
 ) -> Reply {
     require_admin(&actor)?;
     let (record, settings) = read_settings(&app).await?;
+    if app.cluster.is_some() && name != settings.api.auth.username {
+        return super::cluster::iam::user_revoke(State(app), Extension(actor), Path(name)).await;
+    }
     let mut tx = app.store.write().await?;
     if name == settings.api.auth.username {
         crate::persistence::Store::save_password(
@@ -478,6 +544,16 @@ async fn policies(
     scope: Scope,
     input: Result<Json<Vec<Rule>>, JsonRejection>,
 ) -> Reply {
+    if app.cluster.is_some() {
+        return super::cluster::iam::user_policies(
+            State(app),
+            Extension(actor),
+            Path(name),
+            scope,
+            input,
+        )
+        .await;
+    }
     require_write(&actor, &scope, &name)?;
     let mut rules = parse(input)?;
     check_rules(&mut rules)?;
@@ -541,6 +617,29 @@ async fn rotate(State(app): State<Arc<App>>, Extension(actor): Extension<Identit
     app.media.sessions.rotate(key)?;
     app.ops.emit("iam", "rotate", "", "");
     Ok(Json(json!("OK")))
+}
+
+pub(super) async fn replicated_audit(
+    app: &App,
+    actor: &Identity,
+    action: &'static str,
+    name: &str,
+) {
+    // A local audit failure cannot roll back a committed Raft mutation.
+    let result = async {
+        let mut tx = app.store.write().await?;
+        audit(&mut tx, actor, action, name).await?;
+        tx.commit().await?;
+        Ok::<(), ApiError>(())
+    }
+    .await;
+    if result.is_err() {
+        tracing::error!(
+            action,
+            "could not record committed cluster IAM mutation in local audit"
+        );
+    }
+    app.ops.emit("iam", action, name, "");
 }
 
 async fn audit(

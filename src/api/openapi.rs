@@ -54,7 +54,7 @@ pub async fn document() -> Json<Value> {
                 "bearer":{"type":"http","scheme":"bearer","bearerFormat":"JWT"},
                 "auth0Bearer":{"type":"http","scheme":"bearer","bearerFormat":"JWT","description":"An Auth0 access token for exchange at POST /api/login."}
             },
-            "schemas":{"Error":{"type":"object","required":["code","message","details"],"properties":{"code":{"type":"integer"},"message":{"type":"string"},"details":{"type":"array","items":{"type":"string"}}}}}
+            "schemas":{"OK":{"const":"OK"},"Error":{"type":"object","required":["code","message","details"],"properties":{"code":{"type":"integer"},"message":{"type":"string"},"details":{"type":"array","items":{"type":"string"}}}}}
         }
     });
     discovery_schemas(&mut spec);
@@ -417,7 +417,7 @@ fn media_paths(spec: &mut Value) {
         "order",
     ][..];
     for (path, methods, query, body) in [
-        ("/fs", &["get"][..], &["details"][..], ""),
+        ("/fs", &["get"][..], &["usage"][..], ""),
         ("/fs", &["put"][..], &[][..], "StorageOperation"),
         ("/fs/{storage}", &["get", "delete"][..], listing, ""),
         (
@@ -438,7 +438,7 @@ fn media_paths(spec: &mut Value) {
         (
             "/session/token/{username}",
             &["put"][..],
-            &[][..],
+            &["domain"][..],
             "ViewerTokens",
         ),
         ("/alias", &["get"][..], &[][..], ""),
@@ -501,6 +501,32 @@ fn media_paths(spec: &mut Value) {
                 "responses":{"200":{"description":"Legacy media response"},"400":error(),
                     "401":error(),"403":error(),"404":error(),"503":error()}
             });
+            let response = match (path, *method) {
+                ("/fs", "get") => Some("StorageMounts"),
+                ("/fs/{storage}", "get") => Some("StorageFiles"),
+                ("/fs/{storage}", "delete") => Some("Paths"),
+                ("/fs", "put")
+                | ("/rtmp/disconnect" | "/srt/disconnect", "put")
+                | ("/alias/rule", "delete") => Some("OK"),
+                ("/session/token/{username}", "put") => Some("ViewerTokens"),
+                ("/widget/process/{id}", "get") => Some("ViewerWidget"),
+                ("/alias", "get" | "put") => Some("Aliases"),
+                ("/alias", "post") | ("/alias/rule", "get" | "put") => Some("Alias"),
+                ("/rtmp", "get") => Some("StreamNames"),
+                ("/rtmp/channels" | "/srt/channels", "get") => Some("MediaChannels"),
+                ("/srt", "get") => Some("LegacySrtChannels"),
+                ("/session", "get") => Some("SessionSummary"),
+                ("/session/active", "get") => Some("ActiveSessions"),
+                _ => None,
+            };
+            if let Some(schema) = response {
+                operation["responses"]["200"]["content"] = schema_content(schema);
+            }
+            if path == "/session/token/{username}" {
+                operation["description"] = json!(
+                    "An administrator may issue viewer tokens for an active account. A managed user needs a session write grant on its own name in the selected domain. Playback rechecks managed filesystem permissions and revocation."
+                );
+            }
             if path.ends_with("/{path}") {
                 if matches!(*method, "get" | "head") {
                     operation["responses"]["206"] = json!({"description":"Partial content"});
@@ -529,6 +555,30 @@ fn media_paths(spec: &mut Value) {
         }
     }
     let schemas = &mut spec["components"]["schemas"];
+    schemas["Paths"] = json!({"type":"array","items":{"type":"string"}});
+    schemas["StorageMounts"] = json!({"type":"array","items":{"type":"object","required":["name","type","mount"],
+        "properties":{"name":{"type":"string"},"type":{"type":"string"},"mount":{"type":"string"},
+            "usage":{"type":"object"},"capabilities":{"type":"object","additionalProperties":{"type":"boolean"}}}}});
+    schemas["StorageFiles"] = json!({"type":"array","items":{"type":"object",
+        "required":["name","size_bytes","last_modified"],"properties":{"name":{"type":"string"},
+            "size_bytes":{"type":"integer","minimum":0},"last_modified":{"type":"integer","minimum":0}}}});
+    schemas["ViewerWidget"] = json!({"type":"object","required":["current_sessions","total_sessions","uptime"],
+        "properties":{"current_sessions":{"type":"integer"},"total_sessions":{"type":"integer"},"uptime":{"type":"integer"}}});
+    schemas["StreamNames"] = json!({"type":"array","items":{"type":"object","required":["name"],
+        "properties":{"name":{"type":"string"}}}});
+    schemas["MediaChannels"] = json!({"type":"array","items":{"type":"object",
+        "required":["name","is_proxy","publisher","subscriber"],"properties":{"name":{"type":"string"},
+            "is_proxy":{"type":"boolean"},"publisher":{"type":"object"},
+            "subscriber":{"type":["array","null"],"items":{"type":"object"}}}}});
+    schemas["LegacySrtChannels"] = json!({"type":"array","items":{"type":"object",
+        "required":["name","socketid","subscriber","connections","log"],
+        "properties":{"name":{"type":"string"},"socketid":{"type":"integer"},
+            "subscriber":{"type":"array","items":{"type":"integer"}},"connections":{"type":"object"},
+            "log":{"type":"object"}}}});
+    schemas["SessionSummary"] = json!({"type":"object","additionalProperties":{"type":"object"}});
+    schemas["ActiveSessions"] =
+        json!({"type":"object","additionalProperties":{"type":"array","items":{"type":"object"}}});
+
     schemas["Alias"] = json!({"type":"object","required":["pattern","target"],
         "properties":{"pattern":{"type":"string"},"target":{"type":"string"}}});
     schemas["Aliases"] = json!({"type":"array","items":{"$ref":"#/components/schemas/Alias"}});
@@ -545,6 +595,7 @@ fn operations_paths(spec: &mut Value) {
         ("/healthz", &["get"][..]),
         ("/readyz", &["get"][..]),
         ("/metrics", &["get"][..]),
+        ("/api/v3/iam/me", &["get"][..]),
         ("/api/v3/iam/user", &["get", "post"][..]),
         ("/api/v3/iam/user/{name}", &["get", "put", "delete"][..]),
         ("/api/v3/iam/user/{name}/policy", &["put"][..]),
@@ -603,6 +654,7 @@ fn operations_paths(spec: &mut Value) {
                 operation["requestBody"] = json!({"required":!path.starts_with("/api/v3/events"),"content":schema_content(schema)});
             }
             let identity_response = match (path, *method) {
+                ("/api/v3/iam/me", "get") => Some("Identity"),
                 ("/api/v3/iam/user", "get") => Some("IdentityList"),
                 ("/api/v3/iam/user", "post") | ("/api/v3/iam/user/{name}", "get" | "put") => {
                     Some("Identity")
@@ -612,7 +664,9 @@ fn operations_paths(spec: &mut Value) {
             };
             if let Some(schema) = identity_response {
                 operation["responses"]["200"]["content"] = schema_content(schema);
-                operation["description"] = json!(if *method == "get" {
+                operation["description"] = json!(if path.ends_with("/me") {
+                    "Returns the authenticated identity and its assigned policies. Credentials are redacted."
+                } else if *method == "get" {
                     "Lists or retrieves identities visible to the caller's IAM read policy in the selected domain. Credentials are redacted."
                 } else {
                     "Administrators or callers with scoped IAM write permission may change ordinary identities within the caller's delegated grants."
@@ -759,6 +813,9 @@ fn cluster_paths(spec: &mut Value) {
     for (suffix, methods) in [
         ("", &["get"][..]),
         ("/healthy", &["get"][..]),
+        ("/events", &["post"][..]),
+        ("/events/log", &["post"][..]),
+        ("/events/process", &["post"][..]),
         ("/snapshot", &["get"][..]),
         ("/node", &["get"][..]),
         ("/node/{id}", &["get", "post"][..]),
@@ -789,6 +846,14 @@ fn cluster_paths(spec: &mut Value) {
         ("/process/probe", &["post"][..]),
         ("/process/{id}/metadata", &["get"][..]),
         ("/process/{id}/metadata/{key}", &["get", "put"][..]),
+        ("/db/process", &["get"][..]),
+        ("/db/process/{id}", &["get"][..]),
+        ("/db/map/process", &["get"][..]),
+        ("/db/map/reallocate", &["get"][..]),
+        ("/db/node", &["get"][..]),
+        ("/db/user", &["get"][..]),
+        ("/db/user/{name}", &["get"][..]),
+        ("/db/policies", &["get"][..]),
         ("/db/kv", &["get"][..]),
         ("/db/kv/{key}", &["get", "put", "delete"][..]),
         ("/db/locks", &["get"][..]),
@@ -796,6 +861,8 @@ fn cluster_paths(spec: &mut Value) {
         ("/iam/user", &["get", "post"][..]),
         ("/iam/user/{name}", &["get", "put", "delete"][..]),
         ("/iam/user/{name}/policy", &["put"][..]),
+        ("/iam/reload", &["put"][..]),
+        ("/iam/user/{name}/revoke", &["put"][..]),
         ("/iam/policies", &["get"][..]),
         ("/zone", &["get", "post"][..]),
         ("/zone/{id}", &["get", "put", "delete"][..]),
@@ -814,6 +881,46 @@ fn cluster_paths(spec: &mut Value) {
                 "responses":{"200":{"description":"Success"},"400":error(),"401":error(),"403":error(),
                     "404":error(),"409":error(),"503":error()}
             });
+        }
+    }
+    for suffix in ["/events", "/events/log", "/events/process"] {
+        let local = spec["paths"][format!("/api/v3{suffix}")]["post"].clone();
+        let operation = &mut spec["paths"][format!("/api/v3/cluster{suffix}")]["post"];
+        operation["description"] = json!(
+            "Subscribe to live events from reachable cluster members. Requires an administrator on the leader with quorum. NDJSON records include node_id and core_id."
+        );
+        operation["requestBody"] = local["requestBody"].clone();
+        operation["responses"]["200"] = local["responses"]["200"].clone();
+    }
+    cluster_iam_paths(spec);
+    spec["components"]["schemas"]["ClusterAssignmentMap"] = json!({
+        "type":"object","additionalProperties":{"type":"string","pattern":"^[1-9][0-9]*$"},
+        "description":"Node IDs keyed by process ID followed by @ and domain."
+    });
+    spec["components"]["schemas"]["ClusterStoredNodes"] = json!({"type":"array","items":{
+        "type":"object","required":["id","state","updated_at"],"properties":{
+            "id":{"type":"string"},"state":{"enum":["online","maintenance","offline"]},
+            "updated_at":{"type":"string","format":"date-time"}
+        }
+    }});
+    for (suffix, schema) in [
+        ("/db/process", "Processes"),
+        ("/db/process/{id}", "Process"),
+        ("/db/map/process", "ClusterAssignmentMap"),
+        ("/db/map/reallocate", "ClusterAssignmentMap"),
+        ("/db/node", "ClusterStoredNodes"),
+    ] {
+        let operation = &mut spec["paths"][format!("/api/v3/cluster{suffix}")]["get"];
+        operation["responses"]["200"]["content"] = schema_content(schema);
+        if matches!(suffix, "/db/process" | "/db/process/{id}") {
+            operation["description"] = json!(
+                "Read committed process definitions within the caller's process policy. Use the process state endpoint for live worker observations."
+            );
+        }
+        if suffix == "/db/process/{id}"
+            && let Some(params) = operation["parameters"].as_array_mut()
+        {
+            params.push(json!({"name":"domain","in":"query","schema":{"type":"string"}}));
         }
     }
     spec["components"]["schemas"]["ClusterNodeVersion"] = json!({
@@ -885,6 +992,19 @@ fn cluster_paths(spec: &mut Value) {
     });
     relocation["responses"]["405"] = error();
 
+    spec["paths"]["/api/v3/cluster/node/{id}/state"]["put"]["requestBody"] = json!({
+        "required":true,"content":{"application/json":{"schema":{"oneOf":[
+            {"type":"object","required":["state"],"additionalProperties":false,
+                "properties":{"state":{"enum":["online","maintenance","leave"]}}},
+            {"type":"object","required":["draining","disabled"],"additionalProperties":false,
+                "properties":{"draining":{"type":"boolean"},"disabled":{"type":"boolean"}}}
+        ]}}}
+    });
+    spec["paths"]["/api/v3/cluster/node/{id}/state"]["put"]["responses"]["200"] = ok();
+    spec["paths"]["/api/v3/cluster/node/{id}/state"]["put"]["responses"]["405"] = error();
+    spec["paths"]["/api/v3/cluster/node/{id}/state"]["get"]["responses"]["200"]["content"] = json!({"application/json":{"schema":{"type":"object","required":["state","draining","disabled"],
+            "properties":{"state":{"enum":["online","maintenance","offline"]},
+                "draining":{"type":"boolean"},"disabled":{"type":"boolean"}}}}});
     let node_files = &mut spec["paths"]["/api/v3/cluster/node/{id}/files"]["get"];
     node_files["description"] = json!(
         "List paths by mounted storage on a reachable member. Requires an administrator on the leader with quorum."
@@ -963,6 +1083,60 @@ fn cluster_paths(spec: &mut Value) {
         }}}}
     });
     files["responses"]["507"] = error();
+}
+
+fn cluster_iam_paths(spec: &mut Value) {
+    for suffix in ["/iam/user", "/iam/user/{name}", "/iam/user/{name}/policy"] {
+        let fields = spec["paths"][format!("/api/v3{suffix}")].clone();
+        for method in ["get", "post", "put", "delete"] {
+            if fields[method].is_null() {
+                continue;
+            }
+            let mut operation = fields[method].clone();
+            operation["tags"] = json!(["Cluster"]);
+            operation["responses"]["409"] = error();
+            operation["responses"]["503"] = error();
+            spec["paths"][format!("/api/v3/cluster{suffix}")][method] = operation;
+        }
+    }
+    for (suffix, schema) in [
+        ("/iam/policies", "NamedIdentityPolicies"),
+        ("/db/user", "IdentityList"),
+        ("/db/user/{name}", "Identity"),
+        ("/db/policies", "NamedIdentityPolicies"),
+    ] {
+        let operation = &mut spec["paths"][format!("/api/v3/cluster{suffix}")]["get"];
+        operation["description"] = json!(
+            "Read quorum-fenced IAM data in the selected domain. Account credentials are always redacted."
+        );
+        if let Some(params) = operation["parameters"].as_array_mut() {
+            params.push(json!({"name":"domain","in":"query","schema":{"type":"string"}}));
+        }
+        operation["responses"]["200"]["content"] = schema_content(schema);
+        if suffix.starts_with("/db/") {
+            operation["responses"]["200"]["headers"]["Last-Modified"] = json!({
+                "description":"HTTP date from the newest visible identity record",
+                "schema":{"type":"string"}
+            });
+        }
+    }
+    for suffix in ["/iam/user/{name}/revoke", "/iam/reload"] {
+        let operation = &mut spec["paths"][format!("/api/v3/cluster{suffix}")]["put"];
+        operation["description"] = json!(if suffix.ends_with("reload") {
+            "Confirm this node can read and validate committed IAM data. Requires an administrator."
+        } else {
+            "Invalidate access and refresh tokens for a replicated identity. Requires an administrator on the leader with quorum."
+        });
+        operation["responses"]["200"] = ok();
+        operation["responses"]["405"] = error();
+    }
+    spec["components"]["schemas"]["NamedIdentityPolicies"] = json!({"type":"array","items":{
+        "type":"object","required":["name","domain","types","resource","actions"],"properties":{
+            "name":{"type":"string"},"domain":{"type":"string"},
+            "types":{"type":"array","items":{"type":"string"}},"resource":{"type":"string"},
+            "actions":{"type":"array","items":{"type":"string"}},"effect":{"enum":["allow","deny"],"default":"allow"}
+        }
+    }});
 }
 
 fn error() -> Value {

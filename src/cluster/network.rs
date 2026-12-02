@@ -214,6 +214,10 @@ pub async fn serve(
         VERSION,
         super::files::routes(raft.clone(), worker.media.clone()),
     );
+    let events = Router::new().nest(
+        VERSION,
+        crate::api::operations::peer_event_routes(raft.clone(), worker.clone()),
+    );
     let diagnostics = Router::new().nest(VERSION, super::diagnostics::routes(raft.clone(), worker));
     let routes = Router::new()
         .nest(
@@ -295,7 +299,8 @@ pub async fn serve(
         .layer(DefaultBodyLimit::max(MAX_MESSAGE))
         .with_state(raft)
         .merge(files)
-        .merge(diagnostics);
+        .merge(diagnostics)
+        .merge(events);
     let slots = Arc::new(Semaphore::new(64));
     let acceptor = TlsAcceptor::from(config);
     loop {

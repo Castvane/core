@@ -469,23 +469,40 @@ async fn session_view(app: &App, collectors: &str, summary: bool) -> JsonRespons
 async fn tokens(
     State(app): State<Arc<App>>,
     Path(user): Path<String>,
+    Extension(actor): Extension<crate::auth::Identity>,
+    scope: super::identity::Scope,
     data: Result<Json<Vec<TokenRequest>>, axum::extract::rejection::JsonRejection>,
 ) -> JsonResponse {
-    let (_, settings) = super::read_settings(&app).await?;
-    let known = if settings.api.auth.username.is_empty() {
+    if !actor.administrator()
+        && (actor.name() != Some(user.as_str())
+            || !actor.allows(&scope.domain, "session", &user, "write"))
+    {
+        return Err(ApiError::forbidden("access denied"));
+    }
+    let (record, settings) = super::read_settings(&app).await?;
+    let bootstrap = if settings.api.auth.username.is_empty() {
         "$root"
     } else {
         &settings.api.auth.username
     };
-    if user != known {
-        return Err(ApiError::not_found());
-    }
+    let generation = if bootstrap == user {
+        record.generation
+    } else {
+        Some(
+            super::managed_principal(&app, &user)
+                .await?
+                .ok_or_else(ApiError::not_found)?
+                .generation,
+        )
+    };
     let mut requests = json_body(data)?;
     if requests.len() > 64 {
         return Err(Error::Full.into());
     }
     for request in &mut requests {
-        app.media.sessions.issue(&user, request)?;
+        app.media
+            .sessions
+            .issue(&user, generation.as_deref(), &scope.domain, request)?;
     }
     Ok(Json(json!(requests)))
 }

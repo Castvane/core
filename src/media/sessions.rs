@@ -77,10 +77,20 @@ pub struct Sessions {
     transmitted: std::sync::atomic::AtomicU64,
 }
 
+pub struct ViewerIdentity {
+    pub subject: String,
+    pub generation: Option<String>,
+    pub domain: String,
+}
+
 #[derive(Deserialize, Serialize)]
 struct Token {
     iss: String,
     sub: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    generation: Option<String>,
+    #[serde(default)]
+    domain: String,
     exp: u64,
     scope: String,
     remote: Vec<ipnet::IpNet>,
@@ -125,8 +135,18 @@ impl Sessions {
         &self.limits
     }
 
-    pub fn issue(&self, user: &str, request: &mut TokenRequest) -> Result<(), Error> {
-        if request.ttl_sec == 0 || request.ttl_sec > 604_800 || request.scope.len() > 1024 {
+    pub fn issue(
+        &self,
+        user: &str,
+        generation: Option<&str>,
+        domain: &str,
+        request: &mut TokenRequest,
+    ) -> Result<(), Error> {
+        if request.ttl_sec == 0
+            || request.ttl_sec > 604_800
+            || request.scope.len() > 1024
+            || request.remote.len() > 16
+        {
             return Err(Error::Invalid);
         }
         glob::Pattern::new(&request.scope).map_err(|_| Error::Invalid)?;
@@ -143,6 +163,8 @@ impl Sessions {
         let claim = Token {
             iss: "datarhei-core-media".into(),
             sub: user.into(),
+            generation: generation.map(str::to_owned),
+            domain: domain.to_owned(),
             exp: now_secs(SystemTime::now()) + request.ttl_sec,
             scope: request.scope.clone(),
             remote,
@@ -154,28 +176,39 @@ impl Sessions {
         Ok(())
     }
 
-    pub fn validate_token(&self, token: &str, path: &str, peer: Option<IpAddr>) -> bool {
+    pub fn validate_token(
+        &self,
+        token: &str,
+        paths: &[&str],
+        peer: Option<IpAddr>,
+    ) -> Option<ViewerIdentity> {
         if token.len() > 4096 {
-            return false;
+            return None;
         }
         let mut validation = Validation::new(Algorithm::HS256);
         validation.leeway = 0;
         validation.set_issuer(&["datarhei-core-media"]);
         let Ok(key) = self.key.read() else {
-            return false;
+            return None;
         };
         let Ok(key) = DecodingKey::from_secret(&key) else {
-            return false;
+            return None;
         };
         let Ok(token) = jsonwebtoken::decode::<Token>(token, &key, &validation) else {
-            return false;
+            return None;
         };
         let claim = token.claims;
-        now_secs(SystemTime::now()) < claim.exp
+        let allowed = now_secs(SystemTime::now()) < claim.exp
             && (claim.scope.is_empty()
-                || glob::Pattern::new(&claim.scope).is_ok_and(|pattern| pattern.matches(path)))
+                || glob::Pattern::new(&claim.scope)
+                    .is_ok_and(|pattern| paths.iter().all(|path| pattern.matches(path))))
             && (claim.remote.is_empty()
-                || peer.is_some_and(|peer| claim.remote.iter().any(|net| net.contains(&peer))))
+                || peer.is_some_and(|peer| claim.remote.iter().any(|net| net.contains(&peer))));
+        allowed.then_some(ViewerIdentity {
+            subject: claim.sub,
+            generation: claim.generation,
+            domain: claim.domain,
+        })
     }
 
     fn state(&self) -> std::sync::MutexGuard<'_, Active> {

@@ -6,6 +6,10 @@ use serde_json::Value;
 pub const MAX_VALUE: usize = 32 * 1024;
 pub const MAX_STATE: usize = 8 * 1024 * 1024;
 
+fn is_zero(value: &i64) -> bool {
+    *value == 0
+}
+
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Role {
@@ -31,6 +35,8 @@ pub struct Node {
     pub hardware_encoders: BTreeSet<String>,
     pub draining: bool,
     pub disabled: bool,
+    #[serde(skip_serializing_if = "is_zero")]
+    pub updated_at: i64,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
@@ -98,6 +104,10 @@ pub struct Job {
     pub assignment: Option<Assignment>,
     #[serde(default)]
     pub epoch: u64,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub created_at: i64,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub updated_at: i64,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -122,6 +132,12 @@ pub enum Action {
         collection: Collection,
         key: String,
         expected: Option<u64>,
+    },
+    IdentityChange {
+        previous: String,
+        expected: u64,
+        actor: Option<(String, u64)>,
+        replacement: Option<(String, Value)>,
     },
     Assign {
         key: String,
@@ -331,6 +347,64 @@ impl Data {
                 if let Some(records) = self.collections.get_mut(collection) {
                     records.remove(key);
                 }
+            }
+            Action::IdentityChange {
+                previous,
+                expected,
+                actor,
+                replacement,
+            } => {
+                let current = |name| {
+                    self.get(Collection::Identity, name)
+                        .map_or(0, |row| row.revision)
+                };
+                if current(previous) != *expected
+                    || actor
+                        .as_ref()
+                        .is_some_and(|(name, revision)| current(name) != *revision)
+                {
+                    return Applied::Conflict;
+                }
+                if let Some((name, value)) = replacement {
+                    if *name != *previous && current(name) != 0 {
+                        return Applied::Conflict;
+                    }
+                    if serde_json::from_value::<ClusterAccount>(value.clone())
+                        .map_or(true, |user| user.account.name != *name)
+                    {
+                        return Applied::Invalid;
+                    }
+                    if name != previous {
+                        let outcome = self.mutate(
+                            revision,
+                            &Action::Delete {
+                                collection: Collection::Identity,
+                                key: previous.clone(),
+                                expected: Some(*expected),
+                            },
+                        );
+                        if !matches!(outcome, Applied::Updated(_)) {
+                            return outcome;
+                        }
+                    }
+                    return self.mutate(
+                        revision,
+                        &Action::Put {
+                            collection: Collection::Identity,
+                            key: name.clone(),
+                            value: value.clone(),
+                            expected: Some(if name == previous { *expected } else { 0 }),
+                        },
+                    );
+                }
+                return self.mutate(
+                    revision,
+                    &Action::Delete {
+                        collection: Collection::Identity,
+                        key: previous.clone(),
+                        expected: Some(*expected),
+                    },
+                );
             }
             Action::Assign {
                 key,
@@ -554,6 +628,58 @@ mod tests {
 
     fn apply(data: &mut Data, index: u64, action: Action) -> Applied {
         data.apply(index, &Command { version: 1, action })
+    }
+
+    #[test]
+    fn identity_change_rejects_stale_policy_and_renames_atomically() {
+        let mut data = Data::default();
+        let identity = |name: &str| {
+            serde_json::json!({"account":{
+                "name":name,"alias":"","password_hash":"","administrator":false,
+                "active":true,"generation":"fixture","created_at":1,"updated_at":1
+            },"rules":[]})
+        };
+        for (index, name) in [(1, "caller"), (2, "original"), (3, "occupied")] {
+            assert!(matches!(
+                apply(
+                    &mut data,
+                    index,
+                    Action::Put {
+                        collection: Collection::Identity,
+                        key: name.into(),
+                        value: identity(name),
+                        expected: Some(0),
+                    }
+                ),
+                Applied::Updated(_)
+            ));
+        }
+        let rename = |destination: &str, actor_revision| Action::IdentityChange {
+            previous: "original".into(),
+            expected: 2,
+            actor: Some(("caller".into(), actor_revision)),
+            replacement: Some((destination.into(), identity(destination))),
+        };
+        assert!(matches!(
+            apply(&mut data, 4, rename("replacement", 0)),
+            Applied::Conflict
+        ));
+        assert!(matches!(
+            apply(&mut data, 5, rename("occupied", 1)),
+            Applied::Conflict
+        ));
+        assert!(data.get(Collection::Identity, "original").is_some());
+        assert!(matches!(
+            apply(&mut data, 6, rename("replacement", 1)),
+            Applied::Updated(6)
+        ));
+        assert!(data.get(Collection::Identity, "original").is_none());
+        assert_eq!(
+            data.get(Collection::Identity, "replacement")
+                .unwrap()
+                .revision,
+            6
+        );
     }
 
     #[test]

@@ -96,6 +96,39 @@ impl Principal {
         }))
     }
 
+    pub fn permits_delegation(
+        &self,
+        domain: &str,
+        kind: &str,
+        resource: &str,
+        action: &str,
+    ) -> bool {
+        if action != "any" && !resource.contains(['*', '?', '[', ']']) {
+            return self.permits(domain, kind, resource, action);
+        }
+        let mut allowed = false;
+        for (rule, _) in self.rules.iter() {
+            if (rule.domain != domain && rule.domain != "*")
+                || !rule.types.iter().any(|value| value == kind)
+            {
+                continue;
+            }
+            let any = rule.actions.as_slice() == ["any"];
+            if rule.effect == Effect::Deny {
+                // A wildcard might intersect a denied literal or pattern. Only
+                // delegate wildcard authority when there is no relevant deny.
+                if action == "any" || any || rule.actions.iter().any(|value| value == action) {
+                    return false;
+                }
+            } else if rule.resource == resource
+                && (any || action != "any" && rule.actions.iter().any(|value| value == action))
+            {
+                allowed = true;
+            }
+        }
+        allowed
+    }
+
     pub fn permits(&self, domain: &str, kind: &str, resource: &str, action: &str) -> bool {
         if self.administrator {
             return true;

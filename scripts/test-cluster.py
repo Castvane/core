@@ -321,6 +321,47 @@ def exercise(binary, root, upgrade_from=None):
             "name": "fixture-user", "auth": {"api": {"userpass": PASSWORD}}, "policies": [rule],
         })
         assert created["auth"]["api"]["userpass"] == ""
+        assert leader_node.request("GET", "/api/v3/iam/user/fixture-user")[1] == created
+        assert leader_node.call("GET", "/db/user/fixture-user") == created
+        assert any(row["name"] == "fixture-user" for row in leader_node.call("GET", "/db/user"))
+        assert leader_node.call("GET", "/iam/policies") == [{"name": "fixture-user", **rule}]
+        assert leader_node.call("GET", "/db/policies") == [{"name": "fixture-user", **rule}]
+        assert leader_node.call("PUT", "/iam/reload") == "OK"
+        eventually(lambda: {row["id"] for row in leader_node.call("GET", "/db/node")} == {"1", "2", "3"},
+                   "committed node inventory did not converge")
+        assert leader_node.call("GET", "/db/process") == []
+        assert leader_node.call("GET", "/db/map/process") == {}
+        assert leader_node.call("GET", "/db/map/reallocate") == {}
+        scope = "?domain=fixture"
+        delegate_rule = {"domain": "fixture", "types": ["iam"], "resource": "scoped-*",
+                         "actions": ["read", "write"]}
+        leader_node.call("POST", "/iam/user", {
+            "name": "fixture-delegate", "auth": {"api": {"userpass": PASSWORD}},
+            "policies": [delegate_rule],
+        })
+        status, tokens = leader_node.request("POST", "/api/login",
+                                             {"username": "fixture-delegate", "password": PASSWORD},
+                                             auth=False)
+        assert status == 200
+        root = leader_node.token
+        leader_node.token = tokens["access_token"]
+        try:
+            assert leader_node.request("POST", f"/api/v3/iam/user{scope}", {
+                "name": "scoped-child", "auth": {"api": {"userpass": PASSWORD}},
+            })[0] == 200
+            assert [row["name"] for row in leader_node.call("GET", f"/iam/user{scope}")] == ["scoped-child"]
+            leader_node.call("GET", "/db/user/scoped-child", expected=403)
+            leader_node.call("PUT", f"/iam/user/scoped-child/policy{scope}", [rule], expected=403)
+            leader_node.call("PUT", f"/iam/user/scoped-child{scope}", {"superuser": True}, expected=403)
+            assert leader_node.call("PUT", f"/iam/user/scoped-child{scope}",
+                                    {"name": "scoped-renamed"})["name"] == "scoped-renamed"
+            leader_node.call("GET", f"/iam/user/scoped-child{scope}", expected=404)
+            assert leader_node.call("DELETE", f"/iam/user/scoped-renamed{scope}") == "OK"
+            leader_node.call("PUT", "/iam/user/fixture-user/revoke", expected=403)
+        finally:
+            leader_node.token = root
+            leader_node.call("DELETE", "/iam/user/fixture-delegate")
+
         leader_node.call("POST", "/zone", {"id": "test-zone", "limits": {"memory_mbytes": 64}})
         leader_node.call("POST", "/alias", {"pattern": "^/test-alias$", "target": "/fixture.txt"})
 
@@ -355,6 +396,12 @@ def exercise(binary, root, upgrade_from=None):
         root_token = worker.token
         worker.token = managed["access_token"]
         assert worker.request("GET", "/api/v3/config")[0] == 200
+        leader_node.call("PUT", "/iam/user/fixture-user/revoke")
+        eventually(lambda: worker.request("GET", "/api/v3/config")[0] in (401, 403),
+                   "explicit revocation did not reach learner")
+        worker.token = managed["refresh_token"]
+        assert worker.request("GET", "/api/login/refresh")[0] == 401
+        worker.token = eventually(managed_login, "revoked account could not sign in again")["access_token"]
         leader_node.call("PUT", "/iam/user/fixture-user", {"active": False})
         eventually(lambda: worker.request("GET", "/api/v3/config")[0] in (401, 403), "revocation did not reach learner")
         worker.token = root_token
@@ -422,6 +469,30 @@ def exercise(binary, root, upgrade_from=None):
         jobs = leader_node.call("GET", "/node/4/process?id=video&filter=state")
         assert len(jobs) == 1 and jobs[0]["id"] == "video"
         assert jobs[0]["state"]["exec"] == "running" and "config" not in jobs[0]
+        stored = leader_node.call("GET", "/db/process/video")
+        assert stored["id"] == "video" and stored["state"]["order"] == "start" and stored["created_at"] > 0
+        assert leader_node.call("GET", "/db/map/process") == {"video@": "4"}
+        assert leader_node.request("POST", "/api/v3/cluster/events/process", auth=False)[0] in (401, 403)
+        assert worker.request("POST", "/api/v3/cluster/events/process")[0] == 503
+        events = HTTPConnection("127.0.0.1", leader_node.api, timeout=9)
+        try:
+            events.request("POST", "/api/v3/cluster/events/process",
+                           body=json.dumps({"filters": [{"pid": "^video$", "type": "^progress$"}]}),
+                           headers={"Authorization": f"Bearer {leader_node.token}",
+                                    "Content-Type": "application/json"})
+            response = events.getresponse()
+            assert response.status == 200 and response.headers.get_content_type() == "application/x-json-stream"
+            assert json.loads(response.readline()) == {"type": "keepalive"}
+            for _ in range(6):
+                event = json.loads(response.readline(16384))
+                if event.get("node_id") == "4":
+                    assert event["pid"] == "video" and event["type"] == "progress" and event["core_id"]
+                    break
+            else:
+                raise AssertionError("leader did not forward learner process progress")
+        finally:
+            events.close()
+
         assert leader_node.call("GET", "/node/4/process?reference=unmatched") == []
         assert leader_node.call("GET", "/process/video/playback")["http_origin"] == "https://worker-4.example.test"
         report = leader_node.call("GET", "/process/video/report")
@@ -490,7 +561,8 @@ def exercise(binary, root, upgrade_from=None):
         assert recovered.call("GET", "/db/kv/checkpoint-71")["value"] == 71
         eventually(lambda: media_running(recovered, 4), "worker did not resume after quorum recovery")
         recovered.call("PUT", "/leave", {"id": "4"}, expected=409)
-        recovered.call("PUT", "/node/4/state", {"draining": True, "disabled": False})
+        recovered.call("PUT", "/node/4/state", {"state": "maintenance"})
+        assert recovered.call("GET", "/node/4/state")["state"] == "maintenance"
         recovered.call("PUT", "/leave", {"id": "4"}, expected=409)
         recovered.call("PUT", "/process/video/command", {"command": "stop"})
         eventually(lambda: recovered.call("GET", "/process/video/state")["assignment"] is None,

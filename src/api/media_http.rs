@@ -236,10 +236,9 @@ pub async fn public(State(app): State<Arc<App>>, request: Request) -> Result<Res
         && let Some(token) = query_token
         && method == Method::GET
         && response.status().is_success()
-        && app
-            .media
-            .sessions
-            .validate_token(&token, &path, source_peer)
+        && media_token(&app, &token, &path, &path, source_peer)
+            .await
+            .unwrap_or(false)
         && let Ok(cookie) = HeaderValue::from_str(&format!(
             "core_media={token}; Path=/; HttpOnly; SameSite=Strict{}",
             if secure { "; Secure" } else { "" }
@@ -280,6 +279,48 @@ fn basic(media: &Media, mount: Option<&Mount>, headers: &HeaderMap) -> bool {
         })
 }
 
+async fn media_token(
+    app: &App,
+    token: &str,
+    path: &str,
+    resolved: &str,
+    source: Option<std::net::IpAddr>,
+) -> Result<bool, ApiError> {
+    let Some(viewer) = app
+        .media
+        .sessions
+        .validate_token(token, &[path, resolved], source)
+    else {
+        return Ok(false);
+    };
+    let (record, settings) = read_settings(app).await?;
+    let bootstrap = if settings.api.auth.username.is_empty() {
+        "$root"
+    } else {
+        &settings.api.auth.username
+    };
+    if viewer.subject == bootstrap {
+        return Ok(viewer.generation.is_none() || viewer.generation == record.generation);
+    }
+    let Some(generation) = viewer.generation else {
+        return Ok(false);
+    };
+    let Some(principal) = super::managed_principal(app, &viewer.subject).await? else {
+        return Ok(false);
+    };
+    if principal.generation != generation {
+        return Ok(false);
+    }
+    Ok(app.media.mounted(resolved).is_ok_and(|(mount, key)| {
+        principal.permits(
+            &viewer.domain,
+            "fs",
+            &format!("/{}/{}", mount.name, key.as_str()),
+            "read",
+        )
+    }))
+}
+
 async fn authorize_download(
     app: &App,
     headers: &HeaderMap,
@@ -292,11 +333,13 @@ async fn authorize_download(
     if !app.media.private && mount.is_none_or(|mount| mount.auth.is_none()) {
         return Ok(());
     }
-    if parameters.token.as_deref().is_some_and(|token| {
-        app.media.sessions.validate_token(token, path, source)
-            && app.media.sessions.validate_token(token, resolved, source)
-    }) || (mount.is_some_and(|mount| matches!(mount.kind, "mem" | "s3"))
-        && basic(&app.media, mount, headers))
+    if mount.is_some_and(|mount| matches!(mount.kind, "mem" | "s3"))
+        && basic(&app.media, mount, headers)
+    {
+        return Ok(());
+    }
+    if let Some(token) = parameters.token.as_deref()
+        && media_token(app, token, path, resolved, source).await?
     {
         return Ok(());
     }

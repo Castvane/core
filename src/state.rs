@@ -242,6 +242,7 @@ impl App {
                 media: media.clone(),
                 engine: processes.clone(),
                 gate: gate.clone(),
+                ops: ops.clone(),
             };
             let cluster =
                 crate::cluster::Cluster::start(cluster_settings, &store, &media_root, worker)

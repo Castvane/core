@@ -6,7 +6,7 @@ mod identity;
 pub(crate) mod media;
 pub(crate) mod media_http;
 mod openapi;
-mod operations;
+pub(crate) mod operations;
 pub(crate) mod process;
 pub(crate) mod process_dto;
 mod zones;
@@ -365,7 +365,8 @@ async fn authorize(
         .and_then(|suffix| suffix.split_once('/'))
         .is_some_and(|(_, operation)| operation == "probe");
     let read_post = matches!(path, "/api/v3/metrics" | "/api/graph/query")
-        || path.starts_with("/api/v3/events");
+        || path.starts_with("/api/v3/events")
+        || path.starts_with("/api/v3/cluster/events");
     let write = (matches!(
         *request.method(),
         Method::PUT | Method::POST | Method::DELETE
@@ -375,9 +376,14 @@ async fn authorize(
         || cluster_probe;
     // Serialize policy decisions and writes so a request cannot write with a stale policy.
     let _guard = if write
-        && ["/api/v3/config", "/api/v3/iam", "/api/v3/zone"]
-            .iter()
-            .any(|prefix| path.starts_with(prefix))
+        && [
+            "/api/v3/config",
+            "/api/v3/iam",
+            "/api/v3/zone",
+            "/api/v3/cluster/iam",
+        ]
+        .iter()
+        .any(|prefix| path.starts_with(prefix))
     {
         Some(app.writes.lock().await)
     } else {
@@ -416,12 +422,6 @@ async fn authorize(
         return Err(ApiError::Http(
             StatusCode::CONFLICT,
             "use the cluster process API to change desired state",
-        ));
-    }
-    if app.cluster.is_some() && write && path.starts_with("/api/v3/iam/user") {
-        return Err(ApiError::Http(
-            StatusCode::CONFLICT,
-            "use the cluster IAM API for managed identities",
         ));
     }
     if write && settings.api.read_only {
@@ -484,21 +484,21 @@ fn managed_route(
                 && identity.allows(&domain, "process", &resource, action)
         }
         ("process", _) => identity.allows(&domain, "process", &resource, action),
-        // Collection and write handlers enforce the account and policy scopes.
-        ("iam", "user") => matches!(*method, Method::GET | Method::HEAD | Method::POST),
-        ("iam", _) if rest.starts_with("user/") => match rest["user/".len()..].split_once('/') {
-            None => matches!(
-                *method,
-                Method::GET | Method::HEAD | Method::PUT | Method::DELETE
-            ),
-            Some((_, "policy")) => *method == Method::PUT,
-            Some(_) => false,
-        },
+        ("iam", "me") if !write => true,
+        ("iam", _) => iam_route(rest, method),
+        ("cluster", _) if rest.starts_with("iam/") => iam_route(&rest["iam/".len()..], method),
+        ("cluster", "db/user" | "db/policies" | "db/process") if !write => true,
+        ("cluster", _)
+            if !write && (rest.starts_with("db/user/") || rest.starts_with("db/process/")) =>
+        {
+            true
+        }
         ("zone", "") if !write => true,
         ("zone", _) if !write => {
             &*resource == crate::zone::DEFAULT
                 || identity.allows(&domain, "zone", &resource, action)
         }
+        ("session", _) if write && rest.starts_with("token/") && *method == Method::PUT => true,
         ("fs", _) if !rest.is_empty() && rest.contains('/') => {
             if write && rest.ends_with('/') {
                 return false;
@@ -515,6 +515,23 @@ fn managed_route(
             identity.allows(&api_domain, "api", &format!("/api/v3/{path}"), action)
         }
         _ => false,
+    }
+}
+
+fn iam_route(path: &str, method: &Method) -> bool {
+    match path {
+        "policies" => matches!(*method, Method::GET | Method::HEAD),
+        "user" => matches!(*method, Method::GET | Method::HEAD | Method::POST),
+        _ => path
+            .strip_prefix("user/")
+            .is_some_and(|path| match path.split_once('/') {
+                None => matches!(
+                    *method,
+                    Method::GET | Method::HEAD | Method::PUT | Method::DELETE
+                ),
+                Some((_, "policy")) => *method == Method::PUT,
+                Some(_) => false,
+            }),
     }
 }
 

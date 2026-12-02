@@ -1,3 +1,5 @@
+pub(super) mod iam;
+
 use openraft::rt::WatchReceiver;
 
 use std::{collections::BTreeSet, sync::Arc};
@@ -11,12 +13,13 @@ use axum::{
     },
     http::{StatusCode, Uri},
     response::IntoResponse,
-    routing::{get, put},
+    routing::{get, post, put},
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use super::{ApiError, media};
+use super::identity::Scope;
+use super::{ApiError, identity, media};
 use crate::{
     App,
     auth::Identity,
@@ -36,6 +39,12 @@ pub fn routes() -> Router<Arc<App>> {
         Router::new()
             .route("/", get(about))
             .route("/healthy", get(health))
+            .route("/events", post(super::operations::cluster_log_events))
+            .route("/events/log", post(super::operations::cluster_log_events))
+            .route(
+                "/events/process",
+                post(super::operations::cluster_process_events),
+            )
             .route("/snapshot", get(snapshot))
             .route("/reallocation", put(relocate))
             .route("/node", get(nodes))
@@ -59,13 +68,25 @@ pub fn routes() -> Router<Arc<App>> {
                     .delete(node_file),
             )
             .route("/node/{id}/state", get(node_state).put(set_node_state))
-            .route("/iam/user", get(users).post(user_add))
+            .route("/iam/user", get(iam::users).post(iam::user_add))
             .route(
                 "/iam/user/{name}",
-                get(user_get).put(user_update).delete(user_remove),
+                get(iam::user_get)
+                    .put(iam::user_update)
+                    .delete(iam::user_remove),
             )
-            .route("/iam/user/{name}/policy", put(user_policies))
-            .route("/iam/policies", get(policy_list))
+            .route("/iam/user/{name}/policy", put(iam::user_policies))
+            .route("/iam/policies", get(iam::policy_list))
+            .route("/iam/user/{name}/revoke", put(iam::user_revoke))
+            .route("/iam/reload", put(iam::iam_reload))
+            .route("/db/process", get(stored_processes))
+            .route("/db/process/{id}", get(stored_process))
+            .route("/db/map/process", get(process_map))
+            .route("/db/map/reallocate", get(relocation_map))
+            .route("/db/node", get(stored_nodes))
+            .route("/db/user", get(iam::stored_users))
+            .route("/db/user/{name}", get(iam::stored_user))
+            .route("/db/policies", get(iam::stored_policies))
             .route("/zone", get(zones).post(zone_add))
             .route("/zone/{id}", get(zone).put(zone_update).delete(zone_delete))
             .route(
@@ -131,8 +152,12 @@ impl From<Failure> for ApiError {
     }
 }
 
+fn enabled(app: &App) -> Result<&Cluster, ApiError> {
+    app.cluster.as_deref().ok_or_else(ApiError::not_found)
+}
+
 fn authorized<'a>(app: &'a App, actor: &Identity) -> Result<&'a Cluster, ApiError> {
-    let cluster = app.cluster.as_deref().ok_or_else(ApiError::not_found)?;
+    let cluster = enabled(app)?;
     if !actor.administrator() {
         return Err(ApiError::forbidden(
             "cluster administration requires an administrator",
@@ -287,13 +312,29 @@ async fn leave(
 
 async fn node_state(State(app): StateArg, Extension(actor): Actor, Path(id): Path<u64>) -> Reply {
     let cluster = authorized(&app, &actor)?;
-    Ok(Json(cluster.node_state(id).await?))
+    let mut node = cluster.node_state(id).await?;
+    node["state"] = json!(legacy_node_state(
+        node["draining"] == true,
+        node["disabled"] == true
+    ));
+    Ok(Json(node))
+}
+
+fn legacy_node_state(draining: bool, disabled: bool) -> &'static str {
+    if disabled {
+        "offline"
+    } else if draining {
+        "maintenance"
+    } else {
+        "online"
+    }
 }
 
 #[derive(Deserialize)]
-struct NodeChange {
-    draining: bool,
-    disabled: bool,
+#[serde(untagged, deny_unknown_fields)]
+enum NodeChange {
+    Legacy { state: String },
+    Flags { draining: bool, disabled: bool },
 }
 
 async fn set_node_state(
@@ -303,10 +344,17 @@ async fn set_node_state(
     data: Result<Json<NodeChange>, JsonRejection>,
 ) -> Reply {
     let cluster = authorized(&app, &actor)?;
-    let data = body(data)?;
-    cluster
-        .set_node_state(id, data.draining, data.disabled)
-        .await?;
+    match body(data)? {
+        NodeChange::Legacy { state } => match state.as_str() {
+            "online" => cluster.set_node_state(id, false, false).await?,
+            "maintenance" => cluster.set_node_state(id, true, false).await?,
+            "leave" => cluster.remove_member(id).await?,
+            _ => return Err(Failure::Invalid.into()),
+        },
+        NodeChange::Flags { draining, disabled } => {
+            cluster.set_node_state(id, draining, disabled).await?
+        }
+    }
     Ok(Json(json!("OK")))
 }
 
@@ -435,6 +483,124 @@ async fn unlock(
     Ok(Json(json!("OK")))
 }
 
+fn stored_process_view(job: Job) -> Result<Value, ApiError> {
+    let dto: super::process_dto::Configuration = serde_json::from_value(job.config.clone())?;
+    let (config, _) = dto.into_config();
+    let mut state =
+        super::process_dto::state(&config, job.desired, &crate::engine::Runtime::default());
+    // This view describes committed desired state. The runtime view comes
+    // from the assigned worker via /cluster/process/{id}/state.
+    state["exec"] = json!(if job.desired { "deploying" } else { "finished" });
+    let report = super::process_dto::report(
+        &crate::engine::Run {
+            created: job.created_at,
+            ..Default::default()
+        },
+        &[],
+        &config.limits,
+    );
+    let mut view = json!({
+        "id":config.id,"owner":config.owner,"domain":config.domain,"type":"ffmpeg",
+        "reference":config.reference,"core_id":"","created_at":job.created_at,"updated_at":job.updated_at,
+        "config":job.config,"state":state,"report":report
+    });
+    if !job.metadata.is_empty() {
+        view["metadata"] = json!(job.metadata);
+    }
+    Ok(view)
+}
+
+async fn stored_processes(State(app): StateArg, Extension(actor): Actor) -> Reply {
+    let state = enabled(&app)?.authenticated_state().await?;
+    let mut result = Vec::new();
+    for (id, record) in state.records(Collection::Process) {
+        let domain = record.value["config"]["domain"]
+            .as_str()
+            .unwrap_or_default();
+        if actor.allows(domain, "process", id, "read") {
+            result.push(stored_process_view(serde_json::from_value(
+                record.value.clone(),
+            )?)?);
+        }
+    }
+    Ok(Json(json!(result)))
+}
+
+async fn stored_process(
+    State(app): StateArg,
+    Extension(actor): Actor,
+    Path(id): Path<String>,
+    scope: Scope,
+) -> Reply {
+    if !actor.allows(&scope.domain, "process", &id, "read") {
+        return Err(ApiError::forbidden("access denied"));
+    }
+    let state = enabled(&app)?.authenticated_state().await?;
+    let record = state
+        .get(Collection::Process, &id)
+        .filter(|record| {
+            record.value["config"]["domain"]
+                .as_str()
+                .unwrap_or_default()
+                == scope.domain
+        })
+        .ok_or(Failure::Missing)?;
+    Ok(Json(stored_process_view(serde_json::from_value(
+        record.value.clone(),
+    )?)?))
+}
+
+async fn process_map(State(app): StateArg, Extension(actor): Actor) -> Reply {
+    assignment_map(authorized(&app, &actor)?, false).await
+}
+
+async fn relocation_map(State(app): StateArg, Extension(actor): Actor) -> Reply {
+    assignment_map(authorized(&app, &actor)?, true).await
+}
+
+async fn assignment_map(cluster: &Cluster, pending: bool) -> Reply {
+    let state = cluster.authenticated_state().await?;
+    let mut entries = std::collections::BTreeMap::new();
+    for (id, record) in state.records(Collection::Process) {
+        let job: Job = serde_json::from_value(record.value.clone())?;
+        let domain = job.config["domain"].as_str().unwrap_or_default();
+        if let Some(node) = job.assignment.and_then(|assignment| {
+            if pending {
+                assignment.relocate_to
+            } else {
+                Some(assignment.node)
+            }
+        }) {
+            entries.insert(format!("{id}@{domain}"), node.to_string());
+        }
+    }
+    Ok(Json(json!(entries)))
+}
+
+async fn stored_nodes(State(app): StateArg, Extension(actor): Actor) -> Reply {
+    let state = authorized(&app, &actor)?.authenticated_state().await?;
+    let entries: Result<Vec<_>, ApiError> = state
+        .records(Collection::Node)
+        .map(|(id, record)| {
+            let node: Node = serde_json::from_value(record.value.clone())?;
+            let status = legacy_node_state(node.draining, node.disabled);
+            let updated_at = if node.updated_at == 0 {
+                "0001-01-01T00:00:00Z".into()
+            } else {
+                time::OffsetDateTime::from_unix_timestamp(node.updated_at)
+                    .ok()
+                    .and_then(|date| {
+                        date.format(&time::format_description::well_known::Rfc3339)
+                            .ok()
+                    })
+                    .ok_or(Failure::Invalid)?
+            };
+            Ok(json!({"id":id,"state":status,"updated_at":updated_at}))
+        })
+        .collect();
+    Ok(Json(json!(entries?)))
+}
+
 async fn process_list(State(app): StateArg, Extension(actor): Actor) -> Reply {
     let state = authorized(&app, &actor)?.committed().await?;
     Ok(Json(json!(
@@ -479,7 +645,11 @@ async fn process_config(
     Ok(Json(job.config))
 }
 
-async fn save_job(cluster: &Cluster, key: String, job: Job, expected: u64) -> Reply {
+async fn save_job(cluster: &Cluster, key: String, mut job: Job, expected: u64) -> Reply {
+    job.updated_at = crate::engine::unix_now();
+    if expected == 0 {
+        job.created_at = job.updated_at;
+    }
     let config = job.config.clone();
     cluster
         .write(Action::Put {
@@ -520,6 +690,8 @@ async fn process_add(
         metadata: Default::default(),
         assignment: None,
         epoch: 0,
+        created_at: 0,
+        updated_at: 0,
     };
     save_job(cluster, id, job, 0).await
 }
@@ -921,220 +1093,6 @@ async fn alias_delete(
         .ok_or(Failure::Missing)?;
     rules.remove(index);
     alias_save(cluster, revision, rules).await
-}
-
-use crate::{
-    cluster::model::ClusterAccount,
-    iam::{Account, Rule},
-};
-
-#[derive(Default, Deserialize)]
-#[serde(default)]
-struct UserWrite {
-    name: String,
-    alias: Option<String>,
-    active: Option<bool>,
-    superuser: Option<bool>,
-    auth: UserAuth,
-    policies: Option<Vec<Rule>>,
-}
-
-#[derive(Default, Deserialize)]
-#[serde(default)]
-struct UserAuth {
-    api: UserPassword,
-}
-
-#[derive(Default, Deserialize)]
-#[serde(default)]
-struct UserPassword {
-    userpass: String,
-}
-
-fn public_identity(identity: ClusterAccount) -> Value {
-    super::identity::scrubbed(
-        &identity.account.name,
-        Some(&identity.account),
-        identity.rules,
-        false,
-    )
-}
-
-fn policies(rules: &mut [Rule]) -> Result<(), ApiError> {
-    if rules.len() > 64 {
-        return Err(Failure::Invalid.into());
-    }
-    for rule in rules {
-        rule.normalize().map_err(ApiError::bad_request)?;
-    }
-    Ok(())
-}
-
-async fn users(State(app): StateArg, Extension(actor): Actor) -> Reply {
-    let state = authorized(&app, &actor)?.committed().await?;
-    let users: Vec<_> = state
-        .records(Collection::Identity)
-        .map(|(_, record)| serde_json::from_value(record.value.clone()).map(public_identity))
-        .collect::<Result<_, _>>()?;
-    Ok(Json(json!(users)))
-}
-
-async fn find_identity(cluster: &Cluster, name: &str) -> Result<(u64, ClusterAccount), ApiError> {
-    let state = cluster.committed().await?;
-    let record = state
-        .get(Collection::Identity, name)
-        .ok_or(Failure::Missing)?;
-    Ok((
-        record.revision,
-        serde_json::from_value(record.value.clone())?,
-    ))
-}
-
-async fn user_get(
-    State(app): StateArg,
-    Extension(actor): Actor,
-    Path(name): Path<String>,
-) -> Reply {
-    let (_, identity) = find_identity(authorized(&app, &actor)?, &name).await?;
-    Ok(Json(public_identity(identity)))
-}
-
-async fn policy_list(State(app): StateArg, Extension(actor): Actor) -> Reply {
-    let state = authorized(&app, &actor)?.committed().await?;
-    let entries = state
-        .records(Collection::Identity)
-        .map(|(name, record)| (name, &record.value["rules"]));
-    Ok(Json(json!(
-        entries.collect::<std::collections::BTreeMap<_, _>>()
-    )))
-}
-
-async fn user_add(
-    State(app): StateArg,
-    Extension(actor): Actor,
-    data: Result<Json<UserWrite>, JsonRejection>,
-) -> Reply {
-    let input = body(data)?;
-    let name = input.name.clone();
-    write_identity(&app, authorized(&app, &actor)?, name, input, None).await
-}
-
-async fn user_update(
-    State(app): StateArg,
-    Extension(actor): Actor,
-    Path(name): Path<String>,
-    data: Result<Json<UserWrite>, JsonRejection>,
-) -> Reply {
-    let cluster = authorized(&app, &actor)?;
-    let old = find_identity(cluster, &name).await?;
-    write_identity(&app, cluster, name, body(data)?, Some(old)).await
-}
-
-async fn write_identity(
-    app: &App,
-    cluster: &Cluster,
-    name: String,
-    mut input: UserWrite,
-    old: Option<(u64, ClusterAccount)>,
-) -> Reply {
-    let _guard = app.writes.lock().await;
-    let (_, settings) = super::read_settings(app).await?;
-    if !crate::iam::valid_name(&name)
-        || name == settings.api.auth.username
-        || (!input.name.is_empty() && input.name != name)
-        || input.alias.as_ref().is_some_and(|alias| alias.len() > 256)
-    {
-        return Err(Failure::Invalid.into());
-    }
-    let now = crate::engine::unix_now();
-    let (revision, mut identity) = old.unwrap_or_else(|| {
-        (
-            0,
-            ClusterAccount {
-                account: Account {
-                    name: name.clone(),
-                    alias: String::new(),
-                    password_hash: String::new(),
-                    administrator: false,
-                    active: true,
-                    generation: String::new(),
-                    created_at: now,
-                    updated_at: now,
-                },
-                rules: Vec::new(),
-            },
-        )
-    });
-    let password = zeroize::Zeroizing::new(std::mem::take(&mut input.auth.api.userpass));
-    if revision == 0 || !password.is_empty() {
-        crate::state::validate_password(&password).map_err(|_| Failure::Invalid)?;
-        identity.account.password_hash = crate::auth::hash_password(password)
-            .await
-            .map_err(|_| Failure::Unavailable)?;
-    }
-    if let Some(value) = input.alias {
-        identity.account.alias = value;
-    }
-    if let Some(value) = input.active {
-        identity.account.active = value;
-    }
-    if let Some(value) = input.superuser {
-        identity.account.administrator = value;
-    }
-    if let Some(mut rules) = input.policies {
-        policies(&mut rules)?;
-        identity.rules = rules;
-    }
-    identity.account.updated_at = now;
-    identity.account.generation = uuid::Uuid::new_v4().to_string();
-    save_identity(cluster, name, revision, identity).await
-}
-
-async fn save_identity(
-    cluster: &Cluster,
-    name: String,
-    revision: u64,
-    identity: ClusterAccount,
-) -> Reply {
-    cluster
-        .write(Action::Put {
-            collection: Collection::Identity,
-            key: name,
-            value: serde_json::to_value(&identity)?,
-            expected: Some(revision),
-        })
-        .await?;
-    Ok(Json(public_identity(identity)))
-}
-
-async fn user_policies(
-    State(app): StateArg,
-    Extension(actor): Actor,
-    Path(name): Path<String>,
-    data: Result<Json<Vec<Rule>>, JsonRejection>,
-) -> Reply {
-    let cluster = authorized(&app, &actor)?;
-    let (revision, mut identity) = find_identity(cluster, &name).await?;
-    identity.rules = body(data)?;
-    policies(&mut identity.rules)?;
-    let response = json!(identity.rules);
-    let _ = save_identity(cluster, name, revision, identity).await?;
-    Ok(Json(response))
-}
-
-async fn user_remove(
-    State(app): StateArg,
-    Extension(actor): Actor,
-    Path(name): Path<String>,
-) -> Reply {
-    authorized(&app, &actor)?
-        .write(Action::Delete {
-            collection: Collection::Identity,
-            key: name,
-            expected: None,
-        })
-        .await?;
-    Ok(Json(json!("OK")))
 }
 
 async fn node_files(

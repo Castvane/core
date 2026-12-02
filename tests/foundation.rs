@@ -199,6 +199,26 @@ async fn discovery_local_login_refresh_and_policy() {
         .await;
     assert_eq!(status, 200);
     assert_eq!(docs["openapi"], "3.1.0");
+    let mut pending = vec![&docs];
+    while let Some(node) = pending.pop() {
+        match node {
+            Value::Object(fields) => {
+                if let Some(reference) = fields.get("$ref").and_then(Value::as_str) {
+                    let pointer = reference
+                        .strip_prefix('#')
+                        .expect("local OpenAPI reference");
+                    assert!(
+                        docs.pointer(pointer).is_some(),
+                        "unresolved schema {reference}"
+                    );
+                }
+                pending.extend(fields.values());
+            }
+            Value::Array(values) => pending.extend(values),
+            _ => {}
+        }
+    }
+
     assert_eq!(
         docs["paths"]["/api"]["get"]["responses"]["200"]["content"]["application/json"]["schema"]["$ref"],
         "#/components/schemas/Discovery"

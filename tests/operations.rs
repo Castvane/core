@@ -879,7 +879,8 @@ async fn delegated_identity_management_checks_previous_and_proposed_grants() {
         {"domain":"tenant","types":["process"],"resource":"*","actions":["read"]},
         {"domain":"tenant","types":["process"],"resource":"private","actions":["read"],"effect":"deny"},
         {"domain":"tenant","types":["iam"],"resource":"external-reader","actions":["read"]},
-        {"domain":"operations","types":["api"],"resource":"/api/v3/config","actions":["read"]}
+        {"domain":"operations","types":["api"],"resource":"/api/v3/config","actions":["read"]},
+        {"domain":"tenant","types":["zone"],"resource":"regional-*","actions":["any"]}
     ]);
     for (name, admin, rules) in [
         ("delegate", false, policy),
@@ -905,6 +906,11 @@ async fn delegated_identity_management_checks_previous_and_proposed_grants() {
     }
     let (token, _) = node.login("delegate", PASSWORD).await;
     let token = Some(token.as_str());
+    node.call("GET", "/api/v3/iam/me", None, None, 403).await;
+    let me = node.call("GET", "/api/v3/iam/me", token, None, 200).await;
+    assert_eq!(me["name"], "delegate");
+    assert_eq!(me["auth"]["api"]["userpass"], "");
+    assert_eq!(me["policies"].as_array().unwrap().len(), 6);
     node.call(
         "GET",
         "/api/v3/config?domain=tenant&apidomain=operations",
@@ -1061,6 +1067,28 @@ async fn delegated_identity_management_checks_previous_and_proposed_grants() {
         )
         .await;
     assert_eq!(renamed["policies"], json!([literal]));
+    let inherited =
+        json!([{"domain":"tenant","types":["zone"],"resource":"regional-*","actions":["any"]}]);
+    assert_eq!(
+        node.call(
+            "PUT",
+            &format!("{iam}/staff-renamed/policy?domain=tenant"),
+            token,
+            Some(inherited.clone()),
+            200
+        )
+        .await,
+        inherited
+    );
+    node.call(
+        "PUT",
+        &format!("{iam}/staff-renamed/policy?domain=tenant"),
+        token,
+        Some(json!([{"domain":"tenant","types":["process"],"resource":"*","actions":["read"]}])),
+        403,
+    )
+    .await;
+
     node.call(
         "GET",
         &format!("{iam}/staff-new?domain=tenant"),

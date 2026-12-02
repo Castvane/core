@@ -348,6 +348,35 @@ impl Cluster {
             .data)
     }
 
+    pub async fn event_sources(
+        &self,
+        kind: &str,
+    ) -> Result<Vec<(u64, reqwest::RequestBuilder)>, Failure> {
+        self.quorum().await?;
+        let metrics = self.raft.metrics();
+        let metrics = metrics.borrow_watched();
+        let sources = metrics
+            .membership_config
+            .nodes()
+            .filter(|(id, _)| **id != self.id)
+            .filter_map(|(id, _)| self.peers.get(id).map(|peer| (*id, peer)))
+            .map(|(id, peer)| {
+                (
+                    id,
+                    self.network
+                        .client
+                        .get(format!(
+                            "{}/internal/cluster/v1/events/{kind}",
+                            peer.address
+                        ))
+                        .header("x-castvane-cluster", self.name.as_str())
+                        .timeout(Duration::from_secs(310)),
+                )
+            })
+            .collect();
+        Ok(sources)
+    }
+
     pub async fn identity(&self, name: &str) -> Result<Option<model::ClusterAccount>, Failure> {
         let state = self.authenticated_state().await?;
         state
@@ -510,10 +539,12 @@ impl Cluster {
         {
             return Ok(());
         }
+        let mut node = peer.node.clone();
+        node.updated_at = crate::engine::unix_now();
         self.write(Action::Put {
             collection: Collection::Node,
             key: id.to_string(),
-            value: json!(peer.node),
+            value: json!(node),
             expected: Some(0),
         })
         .await?;
@@ -623,6 +654,7 @@ impl Cluster {
             serde_json::from_value(record.value.clone()).map_err(|_| Failure::Invalid)?;
         node.draining = draining;
         node.disabled = disabled;
+        node.updated_at = crate::engine::unix_now();
         let value = serde_json::to_value(node).map_err(|_| Failure::Invalid)?;
         self.write(Action::Put {
             collection: Collection::Node,

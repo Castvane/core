@@ -31,6 +31,7 @@ pub struct Worker {
     pub engine: Arc<Engine>,
     pub media: Arc<Media>,
     pub gate: Arc<Gate>,
+    pub ops: Arc<crate::ops::Operations>,
 }
 
 #[derive(Clone, Deserialize, Serialize)]

@@ -72,3 +72,8 @@ Keep node clocks synchronized within one second. The worker stops before its ass
 Use SQLite online backup or a copy after clean shutdown. Backups contain password hashes and may contain stream credentials and private KV entries. Restore a member only to the matching node and cluster identity. Use a newly provisioned learner for a replacement with no valid peer database. Preserve every surviving database and key if quorum is permanently lost. Automated quorum reconstruction remains open.
 
 Cluster-managed identities replicate their hashes and policies. Receivers on followers and learners consult a quorum-backed read fence and deny an identity request while their applied index is behind. Tokens, signing keys and bootstrap administrators are node-local. The separate cluster CA and node keys authenticate internal RPC.
+
+
+### Upgrading cluster IAM
+
+Managed IAM changes use a conditional Raft command to reject writes authorized against stale policy. Complete the rolling upgrade of every member to a build containing that command before creating, renaming, editing, revoking or removing replicated users. Node-local bootstrap sign-in remains available during the rollout. Route cluster IAM mutations and cluster event subscriptions to the current leader. Reads use a quorum-backed fence and can be served by followers that have applied the required revision.

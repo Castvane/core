@@ -86,4 +86,9 @@ PYPORT
         exit 1
     fi
 fi
-cargo test --locked --test media -- --ignored --nocapture --skip benchmark_http_media
+test_args=(--ignored --nocapture --skip benchmark_http_media)
+if [[ -z "${CASTVANE_TEST_FFMPEG:-}" || -z "${CASTVANE_TEST_FFPROBE:-}" ]]; then
+    echo "The patched FFmpeg playout test requires CASTVANE_TEST_FFMPEG and CASTVANE_TEST_FFPROBE."
+    test_args+=(--skip castvane_ffmpeg_playout_switches_sources_without_restarting)
+fi
+cargo test --locked --test media -- "${test_args[@]}"

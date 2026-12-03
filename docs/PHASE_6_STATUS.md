@@ -69,6 +69,8 @@ The control API still runs beside third-party media executables. The process sup
 
 ## Tracked roadmap and release gaps
 
+Use the [first stable Core release milestone](https://github.com/Castvane/core/milestone/1) for current issue status, dependencies, and progress on the remaining work.
+
 | Area | Landed | Remaining |
 | --- | --- | --- |
 | 0–1 Bootstrap, API and authentication | Native CI baseline, persistent config, local JWT, API fixtures, and the versioned UI discovery contract | Verify downstream UI integration and complete per-operation contracts. Legacy browser results remain historical evidence. |

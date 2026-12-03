@@ -4,6 +4,19 @@ Castvane Core is an independent MIT-licensed Rust engine for FFmpeg orchestratio
 
 Production deployments target Linux AMD64 and ARM64, natively or in Docker. Native Windows AMD64 builds are available for development. Encrypted SRT playback is unsupported on Windows. This repository builds the Core-only OCI image for GitHub Container Registry and Docker Hub. A separate distribution repository will build the plug-and-play image with FFmpeg and FFprobe. The [Windows guide](docs/WINDOWS.md) covers MSVC builds, operator-supplied FFmpeg, and running the portable executable without WSL or Docker.
 
+## Release backlog
+
+The [first stable Core release milestone](https://github.com/Castvane/core/milestone/1) tracks the remaining backend work. Each issue has a checklist and links to the relevant contracts or acceptance criteria. The milestone progress bar counts closed issues from this backlog.
+
+- [Next up](https://github.com/Castvane/core/issues?q=is%3Aissue+is%3Aopen+label%3Anext)
+- [In progress](https://github.com/Castvane/core/issues?q=is%3Aissue+is%3Aopen+label%3A%22in+progress%22)
+- [Needs infrastructure](https://github.com/Castvane/core/issues?q=is%3Aissue+is%3Aopen+label%3A%22needs+infrastructure%22)
+- [Needs another repository](https://github.com/Castvane/core/issues?q=is%3Aissue+is%3Aopen+label%3A%22needs+another+repo%22)
+- [Needs approval](https://github.com/Castvane/core/issues?q=is%3Aissue+is%3Aopen+label%3A%22needs+approval%22)
+- [Deferred follow-ups](https://github.com/Castvane/core/issues?q=is%3Aissue+is%3Aopen+label%3Adeferred)
+
+Use the `in progress` label when starting an issue. Update its checklist as work lands, link the commit or test run, and close it once its acceptance criteria pass. The [release status report](docs/PHASE_6_STATUS.md) records completed phase work and verification evidence. First-party UI acceptance belongs to the UI release.
+
 ## Live playout
 
 Use the [Castvane FFmpeg 9.1 build](https://github.com/Castvane/ffmpeg) with `CORE_PLAYOUT_ENABLE=true`. Prefix the configured input address with `playout:` to enable status, reopening, compatible source switching, and keyframe downloads. [Playout API](docs/PHASE_3_STATUS.md#rest-api)

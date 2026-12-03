@@ -443,6 +443,13 @@ async fn resolve(
             .map_err(api_error)?;
             rename(&mut result, "timerange_sec", "timerange_seconds");
             rename(&mut result, "interval_sec", "interval_seconds");
+            if let Some(series) = result["metrics"].as_array_mut() {
+                for metric in series {
+                    if metric["labels"].is_null() {
+                        metric["labels"] = json!({});
+                    }
+                }
+            }
             Ok(result)
         }
         _ => Err(Error::new("unknown GraphQL field")),

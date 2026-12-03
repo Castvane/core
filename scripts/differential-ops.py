@@ -124,8 +124,11 @@ def compare_shape(base, fixture, username, password):
     results["log SSE heartbeat"] = heartbeat("/api/v3/events/log", "text/event-stream")
     results["log JSON heartbeat"] = heartbeat("/api/v3/events/log", "application/x-json-stream")
     results["process JSON heartbeat"] = heartbeat("/api/v3/events/process", "application/x-json-stream")
-    metric = next(row for row in call("GET", "/api/v3/metrics") if row["name"] == "restream_state")
-    results["process state metric descriptor"] = metric["labels"]
+    catalog = {row["name"]: row for row in call("GET", "/api/v3/metrics")}
+    results["process state metric descriptor"] = catalog["restream_state"]["labels"]
+    results["GPU metric descriptors"] = {name: catalog[name]["labels"] for name in (
+        "gpu_usage", "gpu_encoder", "gpu_decoder", "gpu_mem_total", "gpu_mem_free",
+    )}
     current = call("POST", "/api/v3/metrics", payload={
         "timerange_sec": 0, "metrics": [{"name": "uptime_uptime"}],
     })
@@ -134,6 +137,20 @@ def compare_shape(base, fixture, username, password):
         len(points), len(points[0]), isinstance(points[0][0], int),
         isinstance(points[0][1], (int, float)),
     )
+    results["configured metric resolution"] = (current["timerange_sec"], current["interval_sec"])
+    results["null metrics array"] = call("POST", "/api/v3/metrics", payload={
+        "timerange_sec": None, "interval_sec": None, "metrics": None,
+    })["metrics"]
+    results["null metric labels"] = call("POST", "/api/v3/metrics", payload={
+        "metrics": [{"name": "uptime_uptime", "labels": None}],
+    })["metrics"][0]["labels"]
+    results["metric label regular expression"] = sorted(row["labels"]["state"] for row in
+        call("POST", "/api/v3/metrics", payload={
+            "metrics": [{"name": "restream_state", "labels": {"state": "^(running|failed)$"}}],
+        })["metrics"])
+    results["missing metric label"] = call("POST", "/api/v3/metrics", payload={
+        "metrics": [{"name": "restream_state", "labels": {"index": ".*"}}],
+    })["metrics"]
     return results
 
 

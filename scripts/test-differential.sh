@@ -31,7 +31,13 @@ PY
 start() {
     local directory=$1 binary=$2 port=$3
     cd "$directory"
-    exec env -i PATH="$PATH" HOME="$directory" NO_PROXY=127.0.0.1         CORE_ADDRESS="127.0.0.1:$port" CORE_STORAGE_DISK_DIR="$directory/data"         CORE_API_AUTH_ENABLE=true CORE_API_AUTH_DISABLE_LOCALHOST=false         CORE_API_AUTH_USERNAME=fixture CORE_API_AUTH_PASSWORD=differential-test-fixture         CORE_HOST_AUTO=false CORE_UPDATE_CHECK=false CORE_METRICS_ENABLE=true RUST_LOG=warn         "$binary"
+    exec env -i PATH="$PATH" HOME="$directory" NO_PROXY=127.0.0.1 \
+        CORE_ADDRESS="127.0.0.1:$port" CORE_STORAGE_DISK_DIR="$directory/data" \
+        CORE_API_AUTH_ENABLE=true CORE_API_AUTH_DISABLE_LOCALHOST=false \
+        CORE_API_AUTH_USERNAME=fixture CORE_API_AUTH_PASSWORD=differential-test-fixture \
+        CORE_HOST_AUTO=false CORE_UPDATE_CHECK=false CORE_METRICS_ENABLE=true \
+        CORE_METRICS_RANGE_SECONDS=90 CORE_METRICS_INTERVAL_SECONDS=3 RUST_LOG=warn \
+        "$binary"
 }
 (start "$work/go" "$reference" "$go_port") > "$work/go.log" 2>&1 &
 go_pid=$!

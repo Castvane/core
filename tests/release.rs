@@ -179,6 +179,14 @@ async fn graphql_legacy_queries_and_limits() {
         .1["errors"][0]["message"],
         "forbidden"
     );
+    let metric_query = r#"{ metrics(query:{metrics:[{name:"gpu_usage"}]}) { metrics { name } } }"#;
+    assert_eq!(
+        graph(&app, Some(reader), metric_query).await.1["errors"][0]["message"],
+        "forbidden"
+    );
+    let response = graph(&app, Some(&token), metric_query).await.1;
+    assert!(response.get("errors").is_none(), "{response}");
+    assert!(response["data"]["metrics"]["metrics"].is_array());
 
     let (_, body) = graph(&app, Some(&token), "{ thisDoesNotExist }").await;
     assert!(body["errors"].is_array());

@@ -1,4 +1,10 @@
-use std::{collections::BTreeMap, convert::Infallible, pin::Pin, sync::Arc, time::Duration};
+use std::{
+    collections::{BTreeMap, VecDeque},
+    convert::Infallible,
+    pin::Pin,
+    sync::Arc,
+    time::Duration,
+};
 
 use axum::{
     Extension, Json, Router,
@@ -22,7 +28,7 @@ use super::{ApiError, check_network, identify, peer, read_settings};
 use crate::{
     App,
     auth::TokenUse,
-    ops::{Event, METRICS, PROCESS_STATES},
+    ops::{Event, GPU_METRICS, METRICS, Metrics, PROCESS_STATES},
 };
 
 type Reply = Result<Json<Value>, ApiError>;
@@ -187,6 +193,11 @@ async fn describe(State(app): State<Arc<App>>) -> Reply {
         "Summarized current process states",
         &["state"],
     ));
+    descriptions.extend(
+        GPU_METRICS
+            .iter()
+            .map(|&(name, doc, _)| (name, doc, &["index"][..])),
+    );
     descriptions.sort_by_key(|(name, _, _)| *name);
     Ok(Json(json!(
         descriptions
@@ -199,16 +210,62 @@ async fn describe(State(app): State<Arc<App>>) -> Reply {
 #[derive(Default, Deserialize)]
 #[serde(default)]
 pub(super) struct Query {
-    timerange_sec: u64,
-    interval_sec: u64,
-    metrics: Vec<QueryMetric>,
+    timerange_sec: Option<u64>,
+    interval_sec: Option<u64>,
+    metrics: Option<Vec<QueryMetric>>,
 }
 
 #[derive(Deserialize)]
 struct QueryMetric {
     name: String,
     #[serde(default)]
-    labels: std::collections::BTreeMap<String, String>,
+    labels: Option<BTreeMap<String, String>>,
+}
+
+enum MetricLabelPattern {
+    Regex(Regex),
+    Glob(glob::Pattern),
+}
+
+impl MetricLabelPattern {
+    fn parse(value: &str) -> Result<Self, ApiError> {
+        if let Ok(pattern) = RegexBuilder::new(value)
+            .size_limit(16 * 1024)
+            .dfa_size_limit(16 * 1024)
+            .build()
+        {
+            return Ok(Self::Regex(pattern));
+        }
+        glob::Pattern::new(value)
+            .map(Self::Glob)
+            .map_err(|_| ApiError::bad_request("invalid metric label pattern"))
+    }
+
+    fn matches(&self, value: &str) -> bool {
+        match self {
+            Self::Regex(pattern) => pattern.is_match(value),
+            Self::Glob(pattern) => pattern.matches(value),
+        }
+    }
+}
+
+type MetricMatcher = (glob::Pattern, BTreeMap<String, MetricLabelPattern>);
+
+#[derive(Clone, Copy)]
+enum MetricSample {
+    Scalar(&'static str),
+    State(usize),
+    Gpu(usize, usize),
+}
+
+impl MetricSample {
+    fn value(self, sample: &Metrics) -> Option<f64> {
+        match self {
+            Self::Scalar(name) => sample.values.get(name).copied(),
+            Self::State(index) => Some(f64::from(sample.process_states[index])),
+            Self::Gpu(device, metric) => sample.gpu_samples.get(device)?[metric],
+        }
+    }
 }
 
 async fn metrics(State(app): State<Arc<App>>, query: Result<Json<Query>, JsonRejection>) -> Reply {
@@ -218,91 +275,43 @@ async fn metrics(State(app): State<Arc<App>>, query: Result<Json<Query>, JsonRej
 
 pub(super) async fn metrics_query(app: &App, query: Query) -> Reply {
     enabled(app, "enable").await?;
-    if query.metrics.len() > 128
-        || query
-            .metrics
-            .iter()
-            .any(|query| query.name.len() > 256 || query.labels.len() > 16)
-    {
+    let queries = query.metrics.unwrap_or_default();
+    if queries.len() > 128 {
         return Err(ApiError::bad_request("metrics query exceeds limits"));
     }
-    let interval = app.ops.interval.as_secs().max(query.interval_sec);
-    let range = app.ops.range.min(query.timerange_sec);
-    let matchers = query
-        .metrics
+    let requested_range = query.timerange_sec.unwrap_or_default();
+    let interval = app
+        .ops
+        .interval
+        .as_secs()
+        .max(query.interval_sec.unwrap_or_default());
+    let range = app.ops.range.min(requested_range);
+    let matchers = queries
         .into_iter()
         .map(|metric| {
-            let parse = |value: &str| {
-                glob::Pattern::new(value)
-                    .map_err(|_| ApiError::bad_request("invalid metric pattern"))
-            };
-            let name = parse(&metric.name)?;
-            let labels = metric
-                .labels
+            let labels = metric.labels.unwrap_or_default();
+            if metric.name.len() > 256 || labels.len() > 16 {
+                return Err(ApiError::bad_request("metrics query exceeds limits"));
+            }
+            let name = glob::Pattern::new(&metric.name)
+                .map_err(|_| ApiError::bad_request("invalid metric pattern"))?;
+            let labels = labels
                 .into_iter()
                 .map(|(key, value)| {
                     if key.len() > 64 || value.len() > 256 {
                         return Err(ApiError::bad_request("metrics query exceeds limits"));
                     }
-                    Ok((key, parse(&value)?))
+                    Ok((key, MetricLabelPattern::parse(&value)?))
                 })
                 .collect::<Result<BTreeMap<_, _>, ApiError>>()?;
             Ok((name, labels))
         })
         .collect::<Result<Vec<_>, ApiError>>()?;
-    let matches = |name: &str, state: Option<&str>| {
-        matchers.iter().any(|(metric, labels)| {
-            metric.matches(name)
-                && labels.iter().all(|(key, value)| {
-                    key == "state" && state.is_some_and(|state| value.matches(state))
-                })
-        })
-    };
-    let points_for = |measurements: &std::collections::VecDeque<crate::ops::Metrics>| {
-        let last = measurements.back().map_or(0, |sample| sample.ts);
-        let mut result = Vec::new();
-        let series = METRICS.iter().map(|&(name, _)| (name, None)).chain(
-            PROCESS_STATES
-                .iter()
-                .enumerate()
-                .map(|(index, state)| ("restream_state", Some((index, state.wire())))),
-        );
-        for (name, state) in series {
-            if !matches(name, state.map(|(_, state)| state)) {
-                continue;
-            }
-            let mut points = Vec::new();
-            let mut earliest = last;
-            for sample in measurements.iter().rev() {
-                if sample.ts < last.saturating_sub(range as i64) {
-                    break;
-                }
-                if sample.ts > earliest {
-                    continue;
-                }
-                let value = match state {
-                    Some((index, _)) => Some(f64::from(sample.process_states[index])),
-                    None => sample.values.get(name).copied(),
-                };
-                if let Some(value) = value {
-                    let rounded = (value * 1000.0).round_ties_even() / 1000.0;
-                    points.push(json!([sample.ts, rounded]));
-                    earliest = sample
-                        .ts
-                        .saturating_sub(interval.min(i64::MAX as u64) as i64);
-                }
-            }
-            if !points.is_empty() {
-                points.reverse();
-                let labels = state.map_or_else(|| json!({}), |(_, state)| json!({"state":state}));
-                result.push(json!({"name":name,"labels":labels,"values":points}));
-            }
-        }
-        result
-    };
+    let points_for =
+        |measurements: &VecDeque<Metrics>| metric_series(measurements, &matchers, range, interval);
     let values = if matchers.is_empty() {
         Vec::new()
-    } else if query.timerange_sec == 0 {
+    } else if requested_range == 0 {
         let sample = app.ops.current_metrics(&app.processes, &app.media).await;
         points_for(&[sample].into())
     } else {
@@ -311,6 +320,117 @@ pub(super) async fn metrics_query(app: &App, query: Query) -> Reply {
     Ok(Json(
         json!({"timerange_sec":app.ops.range,"interval_sec":app.ops.interval.as_secs(),"metrics":values}),
     ))
+}
+
+fn metric_series(
+    measurements: &VecDeque<Metrics>,
+    matchers: &[MetricMatcher],
+    range: u64,
+    interval: u64,
+) -> Vec<Value> {
+    let Some(last) = measurements.back().map(|sample| sample.ts) else {
+        return Vec::new();
+    };
+    let devices = measurements
+        .iter()
+        .map(|sample| sample.gpu_samples.len())
+        .max()
+        .unwrap_or_default();
+    let indices: Vec<_> = (0..devices).map(|index| index.to_string()).collect();
+    let scalar = METRICS
+        .iter()
+        .map(|&(name, _)| (name, None, MetricSample::Scalar(name)));
+    let states = PROCESS_STATES.iter().enumerate().map(|(index, state)| {
+        (
+            "restream_state",
+            Some(("state", state.wire())),
+            MetricSample::State(index),
+        )
+    });
+    let device_metrics = GPU_METRICS
+        .iter()
+        .enumerate()
+        .flat_map(|(metric, &(name, _, _))| {
+            indices.iter().enumerate().map(move |(device, index)| {
+                (
+                    name,
+                    Some(("index", index.as_str())),
+                    MetricSample::Gpu(device, metric),
+                )
+            })
+        });
+    let mut result = Vec::new();
+    for (name, label, selector) in scalar.chain(states).chain(device_metrics) {
+        if !matchers.iter().any(|(name_pattern, labels)| {
+            name_pattern.matches(name)
+                && labels.iter().all(|(key, pattern)| {
+                    label.is_some_and(|(label_key, value)| {
+                        key == label_key && pattern.matches(value)
+                    })
+                })
+        }) {
+            continue;
+        }
+        let mut points = Vec::new();
+        let mut earliest = last;
+        for sample in measurements.iter().rev() {
+            if sample.ts < last.saturating_sub(range as i64) {
+                break;
+            }
+            if sample.ts <= earliest
+                && let Some(value) = selector.value(sample)
+            {
+                let rounded = (value * 1000.0).round_ties_even() / 1000.0;
+                points.push(json!([sample.ts, rounded]));
+                earliest = sample
+                    .ts
+                    .saturating_sub(interval.min(i64::MAX as u64) as i64);
+            }
+        }
+        if !points.is_empty() {
+            points.reverse();
+            let labels = label.map(|pair| BTreeMap::from([pair]));
+            result.push(json!({"name":name,"labels":labels,"values":points}));
+        }
+    }
+    result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn metric_series_keeps_available_device_samples_and_label_filters() {
+        let sample = |ts, first| Metrics {
+            ts,
+            values: BTreeMap::new(),
+            process_states: [0; PROCESS_STATES.len()],
+            gpu_samples: vec![
+                [first, None, None, None, None],
+                [Some(18.0), None, None, None, None],
+            ],
+        };
+        let measurements = [
+            sample(100, Some(13.125)),
+            sample(102, None),
+            sample(104, Some(27.5)),
+        ]
+        .into();
+        let matchers = [
+            (
+                glob::Pattern::new("gpu_usage").unwrap(),
+                BTreeMap::from([("index".into(), MetricLabelPattern::parse("^0$").unwrap())]),
+            ),
+            (glob::Pattern::new("gpu_encoder").unwrap(), BTreeMap::new()),
+        ];
+        assert_eq!(
+            metric_series(&measurements, &matchers, 5, 2),
+            vec![
+                json!({"name":"gpu_usage","labels":{"index":"0"},"values":[[100,13.125],[104,27.5]]})
+            ]
+        );
+    }
 }
 
 async fn log(State(app): State<Arc<App>>, request: Request) -> Reply {

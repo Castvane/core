@@ -112,6 +112,12 @@ The process, media and operations rows are available with the limits recorded in
 
 See the [media API matrix](PHASE_3_STATUS.md#rest-api) for methods, query fields, storage and alias contracts, feature gates, media mounts and known interoperability limits.
 
+## Metrics
+
+The authenticated `GET /api/v3/metrics` catalog lists available metric families and their label names. `POST /api/v3/metrics` accepts metric names or name globs and optional label filters. Label values use regular expressions, with glob support for patterns such as `*`. An absent or null label map applies no filters. An absent, null, or empty metric list returns an empty current result. The response includes the configured sampling and retention durations and emits `[unix_seconds, value]` pairs with values rounded to three decimal places. REST uses null for an unlabelled series. GraphQL uses an empty object.
+
+Castvane returns recorded samples at the requested spacing. An omitted or zero history interval uses the configured sampling cadence. The Go history API uses a resampling grid and returns an empty series for a zero interval. Castvane's per-device GPU series expose only an index and omit unavailable measurements. The Go per-interface, per-process, and URL-labelled families and GPU limit fields are outside the Castvane metrics catalog. Use scoped process APIs for individual jobs. `CORE_METRICS_ENABLE` gates Castvane's v3 and GraphQL metric queries, independently of the Prometheus switch. The legacy sampling environment variables map to Castvane’s existing `metrics.interval_sec` and `metrics.range_sec` configuration keys.
+
 ## Differential regression
 
 Run all four suites against locally built binaries in temporary environments. Supply a Go binary built from the pinned behavioral reference and install FFmpeg and FFprobe.

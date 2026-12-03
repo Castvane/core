@@ -841,7 +841,7 @@ fn operations_paths(spec: &mut Value) {
             "timerange_sec":{"type":"integer"},"interval_sec":{"type":"integer"},
             "metrics":{"type":"array","items":{"type":"object","required":["name","labels","values"],
                 "properties":{
-                    "name":{"type":"string"},"labels":{"type":"object","additionalProperties":{"type":"string"}},
+                    "name":{"type":"string"},"labels":{"type":["object","null"],"additionalProperties":{"type":"string"}},
                     "values":{"type":"array","items":{"type":"array","minItems":2,"maxItems":2,
                         "prefixItems":[{"type":"integer","description":"Unix seconds"},{"type":"number"}],
                         "items":false
@@ -851,10 +851,15 @@ fn operations_paths(spec: &mut Value) {
         }
     });
     schemas["MetricsQuery"] = json!({"type":"object","properties":{
-        "timerange_sec":{"type":"integer","minimum":0,"default":0,
-            "description":"Zero requests a current sample. A positive duration queries available history."},"interval_sec":{"type":"integer","minimum":0},
-        "metrics":{"type":"array","maxItems":128,"items":{"type":"object","required":["name"],
-            "properties":{"name":{"type":"string"},"labels":{"type":"object","additionalProperties":{"type":"string"}}}}}
+        "timerange_sec":{"type":["integer","null"],"minimum":0,"default":0,
+            "description":"Zero requests a current sample. A positive duration queries available history."},
+        "interval_sec":{"type":["integer","null"],"minimum":0,
+            "description":"Zero, null or omission uses the configured sampling interval."},
+        "metrics":{"type":["array","null"],"maxItems":128,"items":{"type":"object","required":["name"],
+            "properties":{"name":{"type":"string","maxLength":256},
+                "labels":{"type":["object","null"],"maxProperties":16,
+                    "description":"Match string labels by regular expression. Castvane also accepts glob patterns where regular expressions do not compile.",
+                    "propertyNames":{"maxLength":64},"additionalProperties":{"type":"string","maxLength":256}}}}}
     }});
 }
 

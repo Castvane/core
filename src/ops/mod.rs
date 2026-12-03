@@ -34,6 +34,7 @@ pub struct Metrics {
     pub ts: i64,
     pub values: BTreeMap<&'static str, f64>,
     pub process_states: [u32; 6],
+    pub gpu_samples: Vec<[Option<f64>; GPU_METRICS.len()]>,
 }
 
 pub const PROCESS_STATES: [crate::engine::Execution; 6] = [
@@ -124,21 +125,39 @@ pub const METRICS: &[(&str, &str)] = &[
     ),
 ];
 
-type GpuMetric = (&'static str, fn(&resources::Gpu) -> Option<f64>);
+type GpuMetric = (
+    &'static str,
+    &'static str,
+    fn(&resources::Gpu) -> Option<f64>,
+);
 
-const GPU_METRICS: &[GpuMetric] = &[
-    ("gpu_usage", |gpu| gpu.utilization),
-    ("gpu_encoder", |gpu| gpu.encoder),
-    ("gpu_decoder", |gpu| gpu.decoder),
-    ("gpu_mem_total", |gpu| {
+const MAX_GPU_METRICS_DEVICES: usize = 16;
+pub(crate) const GPU_METRICS: [GpuMetric; 5] = [
+    ("gpu_usage", "Percentage of GPU used", |gpu| gpu.utilization),
+    ("gpu_encoder", "Percentage of GPU encoder used", |gpu| {
+        gpu.encoder
+    }),
+    ("gpu_decoder", "Percentage of GPU decoder used", |gpu| {
+        gpu.decoder
+    }),
+    ("gpu_mem_total", "GPU memory total in bytes", |gpu| {
         gpu.memory_bytes.map(|bytes| bytes as f64)
     }),
-    ("gpu_mem_free", |gpu| {
+    ("gpu_mem_free", "GPU memory available in bytes", |gpu| {
         gpu.memory_bytes
             .zip(gpu.memory_used_bytes)
             .map(|(total, used)| total.saturating_sub(used) as f64)
     }),
 ];
+
+fn gpu_samples(
+    host: &resources::Snapshot,
+) -> impl Iterator<Item = [Option<f64>; GPU_METRICS.len()]> {
+    host.gpus
+        .iter()
+        .take(MAX_GPU_METRICS_DEVICES)
+        .map(|gpu| GPU_METRICS.map(|(_, _, read)| read(gpu).filter(|value| value.is_finite())))
+}
 
 pub struct Operations {
     since: Instant,
@@ -600,6 +619,7 @@ impl Operations {
             ts: time::OffsetDateTime::now_utc().unix_timestamp(),
             values,
             process_states,
+            gpu_samples: gpu_samples(host).collect(),
         }
     }
 
@@ -642,11 +662,11 @@ impl Operations {
             self.request_nanos.load(Ordering::Relaxed) as f64 / 1e9
         );
         let host = self.host();
-        for (name, read) in GPU_METRICS {
+        for (name, _, read) in GPU_METRICS {
             let mut samples = host
                 .gpus
                 .iter()
-                .take(16)
+                .take(MAX_GPU_METRICS_DEVICES)
                 .enumerate()
                 .filter_map(|(index, gpu)| {
                     read(gpu)
@@ -712,6 +732,12 @@ mod tests {
                 gpus: vec![gpu; 17],
                 ..resources::Snapshot::default()
             },
+        );
+        let samples: Vec<_> = gpu_samples(&ops.host()).collect();
+        assert_eq!(samples.len(), 16);
+        assert_eq!(
+            samples[0],
+            [Some(13.0), None, Some(17.0), Some(4096.0), Some(2048.0)]
         );
         let text = ops.prometheus();
         assert!(text.contains("castvane_gpu_decoder{index=\"15\"} 17"));

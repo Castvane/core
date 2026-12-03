@@ -282,6 +282,20 @@ impl Environment {
                 ),
             );
         }
+        for (path, key) in [
+            ("metrics.range_sec", "CORE_METRICS_RANGE_SECONDS"),
+            ("metrics.interval_sec", "CORE_METRICS_INTERVAL_SECONDS"),
+        ] {
+            if let Some(value) = get(key) {
+                let seconds = value
+                    .parse::<u64>()
+                    .map_err(|_| "invalid metrics duration")?;
+                if seconds == 0 {
+                    return Err("metrics duration must be positive");
+                }
+                overrides.insert(path, json!(seconds));
+            }
+        }
         for (path, keys) in [
             (
                 "ffmpeg.probe_timeout_seconds",

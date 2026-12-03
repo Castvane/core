@@ -63,9 +63,14 @@ def snapshot(base, username, password):
     status, kind, tokens = request("/api/login/refresh", token=refresh)
     snap["refresh"] = (status, kind, sorted(tokens))
     status, kind, settings = config(token=access)
+    metric_fields = {
+        "metrics.range_seconds": "metrics.range_sec",
+        "metrics.interval_seconds": "metrics.interval_sec",
+    }
     snap["configuration_shape"] = (
         status, kind, sorted(settings), sorted(settings["config"]),
-        settings["config"]["version"], sorted(settings["overrides"]),
+        settings["config"]["version"],
+        sorted(metric_fields.get(field, field) for field in settings["overrides"]),
     )
     for version in (1, 2, 3):
         data = json.dumps({"version": version, "name": "phase-one-differential"}).encode()
@@ -74,8 +79,12 @@ def snapshot(base, username, password):
     snap["malformed_config"] = config("PUT", b"{", access)[:2]
     snap["unsupported_schema"] = config("PUT", b'{"version":99}', access)[:2]
     snap["documentation"] = request("/api/swagger/doc.json", token=access)[:2]
+    gql = b'{"query":"{ ping }"}'
+    snap["anonymous GraphQL"] = request("/api/graph/query", "POST", gql)[:2]
+    snap["GraphQL landing"] = request("/api/graph", token=access)[:2]
+    graph = request("/api/graph/query", "POST", gql, token=access)
     snap["reload"] = request("/api/v3/config/reload", token=access)
-    return snap
+    return snap, graph
 
 
 def main():
@@ -90,11 +99,22 @@ def main():
             parser.error("Use disposable loopback HTTP instances")
     username = os.environ["PHASE1_TEST_USERNAME"]
     password = os.environ["PHASE1_TEST_PASSWORD"]
-    expected, actual = (snapshot(url, username, password) for url in urls)
+    (expected, reference_graph), (actual, castvane_graph) = (
+        snapshot(url, username, password) for url in urls
+    )
     differences = [key for key in expected if expected[key] != actual[key]]
     if differences:
         # Do not display response payloads, credentials, or tokens.
         parser.exit(1, "Contract mismatches: " + ", ".join(differences) + "\n")
+    status, kind, body = reference_graph
+    if (status, kind) != (400, "text/plain") or not any(
+        error.get("message") == "transport not supported"
+        for error in json.loads(body).get("errors", ())
+    ):
+        parser.exit(1, "Unexpected pinned GraphQL transport behavior\n")
+    if castvane_graph != (200, "application/json", {"data": {"ping": "pong"}}):
+        parser.exit(1, "Castvane did not execute the authenticated GraphQL query\n")
+    print("Confirmed the intentional GraphQL JSON transport difference")
     print(f"Matched {len(expected)} Go/Rust contract checks")
 
 

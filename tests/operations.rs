@@ -339,6 +339,8 @@ async fn readiness_metrics_logs_and_events_are_bounded() {
         &[
             ("CORE_METRICS_ENABLE", "true"),
             ("CORE_METRICS_ENABLE_PROMETHEUS", "true"),
+            ("CORE_METRICS_RANGE_SECONDS", "90"),
+            ("CORE_METRICS_INTERVAL_SECONDS", "3"),
             ("CORE_LOG_MAX_LINES", "4"),
         ],
     )
@@ -361,6 +363,28 @@ async fn readiness_metrics_logs_and_events_are_bounded() {
             .unwrap()
             .iter()
             .any(|row| row["name"] == "mem_total")
+    );
+    assert!(
+        descriptions
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|row| { row["name"] == "gpu_usage" && row["labels"] == json!(["index"]) })
+    );
+    let response = node
+        .call(
+            "POST",
+            "/api/v3/metrics",
+            None,
+            Some(json!({
+                "timerange_sec": null, "interval_sec": null, "metrics": null
+            })),
+            200,
+        )
+        .await;
+    assert_eq!(
+        response,
+        json!({"timerange_sec":90,"interval_sec":3,"metrics":[]})
     );
     let scrape = node.raw("GET", "/metrics", None, None).await;
     assert_eq!(scrape.status(), 200);
@@ -814,9 +838,27 @@ async fn legacy_operations_filters_and_process_progress() {
     assert!(sample[0].as_i64().unwrap() > 0);
     assert_eq!(sample[1], 1.0);
     let graph = node.call("POST", "/api/graph/query", None, Some(json!({
-        "query": r#"{ metrics(query:{metrics:[{name:"restream_state",labels:{state:"running"}}]}) { metrics { name values } } }"#
+        "query": "query Other { ping } query Samples($query: MetricsInput!) { metrics(query:$query) { metrics { name labels values } } }",
+        "operationName": "Samples",
+        "variables":{"query":{"metrics":[
+            {"name":"restream_state","labels":{"state":"^running$"}},
+            {"name":"uptime_uptime"}
+        ]}}
     })), 200).await;
-    let sample = graph["data"]["metrics"]["metrics"][0]["values"][0]
+    assert!(graph["data"].get("ping").is_none());
+    let rows = graph["data"]["metrics"]["metrics"].as_array().unwrap();
+    assert_eq!(
+        rows.iter()
+            .find(|row| row["name"] == "uptime_uptime")
+            .unwrap()["labels"],
+        json!({})
+    );
+    let state = rows
+        .iter()
+        .find(|row| row["name"] == "restream_state")
+        .unwrap();
+    assert_eq!(state["labels"], json!({"state":"running"}));
+    let sample = state["values"][0]
         .as_array()
         .unwrap_or_else(|| panic!("unexpected GraphQL metric response: {graph}"));
     assert_eq!(sample.len(), 2);

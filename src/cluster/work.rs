@@ -190,7 +190,7 @@ impl Cluster {
             .collect()
             .await;
         let now = now_ms();
-        self.rebalance(&state, &observations, now).await;
+        self.rebalance(&observations, now).await;
         let mut work: Vec<_> = jobs(&state).collect();
         work.sort_by_key(|(_, job)| {
             job.assignment
@@ -269,14 +269,22 @@ impl Cluster {
         }
     }
 
-    async fn rebalance(&self, state: &Data, observations: &BTreeMap<u64, Observation>, now: u64) {
+    async fn rebalance(&self, observations: &BTreeMap<u64, Observation>, now: u64) {
         let Some(policy) = &self.rebalance else {
+            return;
+        };
+        // A drain or removal may have committed while telemetry was in flight.
+        // Keep topology stable from this fresh read until the proposal commits.
+        let Ok(_update) = self.topology.try_lock() else {
+            return;
+        };
+        let Ok(state) = self.local().await else {
             return;
         };
         if state.last_rebalance_ms.saturating_add(policy.cooldown_ms) > now {
             return;
         }
-        for (key, job) in jobs(state) {
+        for (key, job) in jobs(&state) {
             let Some(current) = job.assignment.as_ref() else {
                 continue;
             };
@@ -295,13 +303,13 @@ impl Cluster {
                     || observed
                         .cpu_pressure
                         .is_none_or(|pressure| pressure > f64::from(policy.below_percent))
-                    || !read_node(state, id)
+                    || !read_node(&state, id)
                         .is_some_and(|node| eligible(id, &node, &job.requirements))
                     || !supplies(observed, &job.requirements)
                 {
                     return false;
                 }
-                remaining_capacity(state, &key, id, &job, observed).is_some()
+                remaining_capacity(&state, &key, id, &job, observed).is_some()
             });
             if let Some((&destination, _)) = destination
                 && let Some(record) = state.get(Collection::Process, &key)

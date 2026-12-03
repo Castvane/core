@@ -566,9 +566,27 @@ impl Cluster {
         for id in &ids {
             self.enrollment_allowed(*id)?;
         }
+        let machine = self
+            .store
+            .machine()
+            .await
+            .map_err(|_| Failure::Unavailable)?;
+        for id in machine
+            .membership
+            .voter_ids()
+            .filter(|id| !ids.contains(id))
+        {
+            Self::check_drained(&machine.data, id)?;
+        }
         tokio::time::timeout(
             Duration::from_secs(8),
-            self.raft.change_membership(ids, false),
+            self.raft.change_membership_if(
+                ids,
+                false,
+                [Precondition::LastLogId {
+                    last_log_id: machine.last,
+                }],
+            ),
         )
         .await
         .map_err(|_| Failure::Uncertain)?
@@ -669,9 +687,6 @@ impl Cluster {
     pub async fn remove_member(&self, id: u64) -> Result<(), Failure> {
         let _update = self.topology.try_lock().map_err(|_| Failure::Conflict)?;
         self.quorum().await?;
-        if id == self.id {
-            return Err(Failure::Conflict);
-        }
         let machine = self
             .store
             .machine()
@@ -681,21 +696,13 @@ impl Cluster {
         if membership.get_node(&id).is_none() {
             return Err(Failure::Missing);
         }
-        let state = &machine.data;
-        let record = state
-            .get(Collection::Node, &id.to_string())
-            .ok_or(Failure::Conflict)?;
-        let node: Node =
-            serde_json::from_value(record.value.clone()).map_err(|_| Failure::Invalid)?;
-        if !node.draining
-            || state
-                .records(Collection::Process)
-                .any(|(_, record)| record.value["assignment"]["node"].as_u64() == Some(id))
-        {
+        let voter = membership.voter_ids().any(|voter| voter == id);
+        if voter && !membership.voter_ids().any(|voter| voter != id) {
             return Err(Failure::Conflict);
         }
+        Self::check_drained(&machine.data, id)?;
         let ids = BTreeSet::from([id]);
-        let change = if membership.voter_ids().any(|voter| voter == id) {
+        let change = if voter {
             ChangeMembers::RemoveVoters(ids)
         } else {
             ChangeMembers::RemoveNodes(ids)
@@ -714,7 +721,25 @@ impl Cluster {
         .await
         .map_err(|_| Failure::Uncertain)?
         .map_err(|_| Failure::Unavailable)?;
-        // Retain the drained node record so a provisioned node stays drained if enrolled again.
+        // OpenRaft hands off leadership after a removal of the local leader commits.
+        // Retain the drained node record so a re-enrolled node stays drained.
+        Ok(())
+    }
+
+    fn check_drained(state: &Data, id: u64) -> Result<(), Failure> {
+        let record = state
+            .get(Collection::Node, &id.to_string())
+            .ok_or(Failure::Conflict)?;
+        let node: Node =
+            serde_json::from_value(record.value.clone()).map_err(|_| Failure::Invalid)?;
+        let reserved = state.records(Collection::Process).any(|(_, record)| {
+            let assignment = &record.value["assignment"];
+            assignment["node"].as_u64() == Some(id)
+                || assignment["relocate_to"].as_u64() == Some(id)
+        });
+        if !node.draining || reserved {
+            return Err(Failure::Conflict);
+        }
         Ok(())
     }
 }
@@ -732,4 +757,42 @@ pub enum Failure {
 
 fn lease_default() -> u64 {
     15_000
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use model::Record;
+
+    #[test]
+    fn incoming_relocation_blocks_removing_a_drained_member() {
+        let mut state = Data::default();
+        state
+            .collections
+            .entry(Collection::Node)
+            .or_default()
+            .insert(
+                "2".into(),
+                Record {
+                    revision: 1,
+                    value: json!({"draining": true}),
+                },
+            );
+        assert!(Cluster::check_drained(&state, 2).is_ok());
+        state
+            .collections
+            .entry(Collection::Process)
+            .or_default()
+            .insert(
+                "video".into(),
+                Record {
+                    revision: 2,
+                    value: json!({"assignment": {"node": 1, "relocate_to": 2}}),
+                },
+            );
+        assert!(matches!(
+            Cluster::check_drained(&state, 2),
+            Err(Failure::Conflict)
+        ));
+    }
 }

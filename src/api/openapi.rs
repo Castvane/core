@@ -1008,13 +1008,25 @@ fn cluster_paths(spec: &mut Value) {
     transfer["responses"]["200"] = ok();
     transfer["responses"]["405"] = error();
 
+    let membership = &mut spec["paths"]["/api/v3/cluster/membership"]["put"];
+    membership["description"] = json!(
+        "Replace the voting set. Voters being removed must be drained and clear of process assignments and pending relocation reservations. Requires an administrator on the leader with quorum and a writable API."
+    );
+    membership["requestBody"] = json!({"required":true,"content":{"application/json":{
+        "schema":{"type":"array","minItems":1,"uniqueItems":true,
+            "items":{"type":"integer","minimum":1}},"example":[1,2,3]
+    }}});
+    membership["responses"]["200"] = ok();
+    membership["responses"]["405"] = error();
+
     let leave = &mut spec["paths"]["/api/v3/cluster/leave"]["put"];
     leave["description"] = json!(
-        "Remove a drained voter or learner with no assignments. Requires the leader, an administrator, quorum and a writable API. Transfer leadership before removing the current leader."
+        "Remove a drained member with no process assignments or pending relocation reservations. Requires an administrator on the leader with quorum and a writable API. An empty body removes the receiving leader. Raft hands off leadership after the change commits. The last voter cannot leave."
     );
     leave["requestBody"] = json!({
         "content":{"application/json":{"schema":{"type":"object",
-            "required":["id"],"properties":{"id":{"type":"string","pattern":"^[0-9]+$"}}
+            "properties":{"id":{"type":["string","null"],"pattern":"^[0-9]*$",
+                "description":"Node to remove. A missing, null or empty ID refers to the receiving leader."}}
         },"example":{"id":"4"}}}
     });
     leave["responses"]["200"] = ok();

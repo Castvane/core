@@ -27,7 +27,7 @@ Cluster paths are under /api/v3/cluster. Administrator authorization and the exi
 | Group | Implemented |
 | --- | --- |
 | Topology | GET root, health, snapshot indices, deployments, node list, node detail, live node build metadata, node process list and node state |
-| Membership | POST preprovisioned node enrollment with optional deadline, PUT replacement voter set, targeted leadership transfer, node drain and disable, and removal of drained voters and learners |
+| Membership | POST preprovisioned node enrollment with optional deadline, PUT replacement voter set, targeted leadership transfer, node drain and disable, and removal of drained voters and learners. A departing leader hands leadership off after committing its removal. Voter-set replacement also checks drain state and outstanding assignments. |
 | Process | GET, POST, PUT and DELETE definitions; configuration, sampled state, reports, probe, playback origin and metadata; command, relocation, and read-only placement preview via relocation PUT |
 | Filesystem | Member file inventory, aggregate storage listing, node mount listing, ranged GET, HEAD, PUT up to 1 MiB, DELETE, and per-node copy and move |
 | IAM | List, create, update and delete managed identities; list and replace policies |
@@ -38,7 +38,7 @@ For configuration, backup, node roles and supervision assumptions see [cluster i
 
 ## Verification and acceptance
 
-The disposable four-node fixture uses three voters, a learner, isolated TLS identities and generated FFmpeg input. It verifies elections, targeted leadership transfer, learner enrollment after log compaction, rejection without a client certificate, KV compare-and-set, lock fencing, distributed IAM authorization and revocation, alias propagation, remote filesystem operations, FFmpeg deployment, relocation previews without writes, relocation, abrupt worker loss, quorum loss, restored voter state, and a bidirectional TCP partition isolating the leader. Unit tests exercise overcommitment and old ownership epochs. Native CI runs the fixture on AMD64 and ARM64.
+The disposable four-node fixture uses three voters, a learner, isolated TLS identities and generated FFmpeg input. It verifies elections, targeted leadership transfer, learner enrollment after log compaction, rejection without a client certificate, KV compare-and-set, lock fencing, distributed IAM authorization and revocation, alias propagation, remote filesystem operations, FFmpeg deployment, relocation previews without writes, relocation, abrupt worker loss, quorum loss, restored voter state, and a bidirectional TCP partition isolating the leader. The fixture also drains and removes its leader, verifies a committed write on the successor, and checks that the final voter cannot leave. Unit tests exercise overcommitment, old ownership epochs and the drain guard for pending relocations. Native CI runs the fixture on AMD64 and ARM64.
 
 One Linux AMD64 debug run measured 72 durable writes plus CAS and locks in 0.78 seconds, learner enrollment in 19 ms, remote deployment in 2.20 seconds, relocation in 11.82 seconds and recovery after worker loss in 11.18 seconds. The fixture uses eight-second leases and loopback networking. These are measurements for a small isolated cluster. A subsequent partition fixture accepted a write from the majority after 4.02 seconds and rejected a write from the isolated leader.
 
@@ -48,7 +48,7 @@ First-party UI acceptance remains open for the Castvane UI. With a disposable cl
 
 ## Open Phase 5 work
 
-- Automatic leave forwarding and leadership handoff for a self-removing leader and live identity rotation.
+- Follower-side leave forwarding and live node identity rotation.
 - Memory and GPU pressure rebalancing, pipeline affinity and failure-domain separation, relocation cancellation, and per-device encoder and decoder session limits.
 - Distributed certificate issuance and renewal leadership. Cluster mode uses externally coordinated public TLS certificates and declines built-in automatic ACME.
 - Legacy playback redirects, cross-node process references and automatic zone routing.

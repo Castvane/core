@@ -99,7 +99,7 @@ pub fn routes() -> Router<Arc<App>> {
             )
             .route("/membership", put(voters))
             .route("/transfer/{id}", put(transfer_leadership))
-            .route("/leave", put(leave))
+            .route("/leave", put(leave).layer(DefaultBodyLimit::max(1024)))
             .route("/db/kv", get(kv_list))
             .route("/db/kv/{key}", get(kv_get).put(kv_put).delete(kv_delete))
             .route("/db/locks", get(locks))
@@ -286,13 +286,16 @@ async fn leave(
     input: Result<Bytes, BytesRejection>,
 ) -> Reply {
     let cluster = authorized(&app, &actor)?;
-    let input = input.map_err(|_| ApiError::bad_request("invalid membership request"))?;
-    if input.len() > 1024 {
-        return Err(ApiError::Http(
-            StatusCode::PAYLOAD_TOO_LARGE,
-            "membership request exceeds 1 KiB",
-        ));
-    }
+    let input = input.map_err(|error| {
+        if error.status() == StatusCode::PAYLOAD_TOO_LARGE {
+            ApiError::Http(
+                StatusCode::PAYLOAD_TOO_LARGE,
+                "membership request exceeds 1 KiB",
+            )
+        } else {
+            ApiError::bad_request("invalid membership request")
+        }
+    })?;
     let target = if input.is_empty() {
         cluster.id
     } else {

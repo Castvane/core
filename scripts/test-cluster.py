@@ -571,6 +571,7 @@ def exercise(binary, root, upgrade_from=None):
         print("Quorum loss, restored voting state, and lease cleanup passed.", flush=True)
 
         recovered.call("PUT", "/leave", {"id": "999"}, expected=404)
+        recovered.call("PUT", "/leave", {"id": "1" * 1024}, expected=413)
         recovered.call("PUT", "/leave", expected=409)
         assert recovered.call("PUT", "/leave", {"id": "4"}) == "OK"
         recovered.call("GET", "/node/4/state", expected=404)
@@ -582,6 +583,21 @@ def exercise(binary, root, upgrade_from=None):
         assert all(node["id"] != "2" for node in recovered.call("GET", "/node"))
         assert recovered.call("GET", "/db/kv/checkpoint-71")["value"] == 71
         print("Drained learner and voter removal passed with quorum and no new assignments.", flush=True)
+
+        successor = cohort[remaining_voter] if recovered.id != remaining_voter else replacement_leader
+        recovered.call("PUT", "/membership", [successor.id], expected=409)
+        recovered.call("PUT", f"/node/{recovered.id}/state", {"state": "maintenance"})
+        status, _ = recovered.request("PUT", "/api/v3/cluster/leave", auth=False)
+        assert status in (401, 403)
+        assert recovered.call("PUT", "/leave") == "OK"
+        eventually(successor.leader, "drained leader removal did not transfer leadership")
+        assert recovered.request("GET", "/readyz", auth=False)[0] == 503
+        assert all(node["id"] != str(recovered.id) for node in successor.call("GET", "/node"))
+        assert successor.call("GET", "/db/kv/checkpoint-71")["value"] == 71
+        successor.call("PUT", "/db/kv/after-leader-leave", {"value": True})
+        successor.call("PUT", f"/node/{successor.id}/state", {"state": "maintenance"})
+        successor.call("PUT", "/leave", expected=409)
+        print("Leader self-removal transferred leadership and preserved the final voter.", flush=True)
     except BaseException:
         for node in cohort.values():
             log = node.directory / "output.log"

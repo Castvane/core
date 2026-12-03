@@ -12,6 +12,7 @@ use axum::{
 };
 use base64::Engine as _;
 use futures_util::{StreamExt, TryStreamExt};
+use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, utf8_percent_encode};
 use tokio_util::io::ReaderStream;
 
 use super::{ApiError, identify, peer, read_settings};
@@ -28,6 +29,20 @@ use crate::{
 
 const MAX_MANIFEST: u64 = 1024 * 1024;
 const IDLE: Duration = Duration::from_secs(15);
+// RFC 8187 attr-char allows these punctuation bytes in the encoded value.
+const FILENAME_ENCODING: &AsciiSet = &NON_ALPHANUMERIC
+    .remove(b'!')
+    .remove(b'#')
+    .remove(b'$')
+    .remove(b'&')
+    .remove(b'+')
+    .remove(b'-')
+    .remove(b'.')
+    .remove(b'^')
+    .remove(b'_')
+    .remove(b'`')
+    .remove(b'|')
+    .remove(b'~');
 
 #[derive(Default)]
 pub struct Parameters {
@@ -43,7 +58,9 @@ pub fn parameters(query: Option<&str>) -> Parameters {
     for (name, value) in url::form_urlencoded::parse(query.unwrap_or_default().as_bytes()).take(40)
     {
         match name.as_ref() {
-            "filename" if value.len() <= 255 => parameters.filename = Some(value.into_owned()),
+            "filename" if !value.is_empty() && value.len() <= 255 => {
+                parameters.filename = Some(value.into_owned())
+            }
             "session" if value.len() <= 64 => parameters.session = Some(value.into_owned()),
             "token" if value.len() <= 4096 => parameters.token = Some(value.into_owned()),
             _ => {}
@@ -425,20 +442,11 @@ pub async fn serve(
     }
     add(&mut response_headers, header::ACCEPT_RANGES, "bytes");
     if let Some(name) = parameters.filename.as_deref() {
-        let quoted = name
-            .chars()
-            .map(|c| {
-                if c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-') {
-                    c
-                } else {
-                    '_'
-                }
-            })
-            .collect::<String>();
+        let encoded = utf8_percent_encode(name, FILENAME_ENCODING);
         add(
             &mut response_headers,
             header::CONTENT_DISPOSITION,
-            &format!("attachment; filename=\"{quoted}\""),
+            &format!("attachment; filename*=UTF-8''{encoded}"),
         );
     }
     if personalised || is_manifest || parameters.filename.is_some() {

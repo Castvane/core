@@ -2,6 +2,7 @@
 """Compare storage and alias contracts on disposable, authenticated loopback cores."""
 
 import argparse
+from email.utils import parsedate_to_datetime
 import json
 import os
 import urllib.error
@@ -46,16 +47,43 @@ def snapshot(origin, username, password, name):
     summary = {}
     summary["filesystem keys"] = sorted({key for item in as_json("GET", f"{root}/fs")
                                             for key in item.keys()})
-    call("PUT", fspath, 201, b"0123456789", True)
+    upload, _ = call("PUT", fspath, 201, b"0123456789", True)
+    summary["upload location"] = upload.get("Content-Location")
     try:
         listing = as_json("GET", f"{root}/fs/disk?glob={target}")
         summary["listing"] = [{k: v for k, v in item.items() if k != "last_modified"}
                               for item in listing]
         headers, _ = call("HEAD", fspath)
         summary["file length"] = headers.get("Content-Length")
+        summary["accept ranges"] = headers.get("Accept-Ranges")
+        ranged_head, body = call("HEAD", fspath, 206, extra={"Range": "bytes=2-5"})
+        summary["ranged HEAD"] = (
+            ranged_head.get("Content-Length"), ranged_head.get("Content-Range"), body,
+        )
+        modified = int(parsedate_to_datetime(headers["Last-Modified"]).timestamp())
+        summary["same-second listing"] = [
+            item["name"] for item in as_json(
+                "GET", f"{root}/fs/disk?glob={target}&lastmod_start={modified}&lastmod_end={modified}",
+            )
+        ]
+        summary["unbounded size maximum"] = [
+            item["name"] for item in as_json("GET", f"{root}/fs/disk?glob={target}&size_max=0")
+        ]
+        summary["signed size filters"] = [
+            item["name"] for item in as_json("GET", f"{root}/fs/disk?glob={target}&size_min=-1&size_max=-1")
+        ]
+        summary["signed timestamp cutoff"] = as_json(
+            "GET", f"{root}/fs/disk?glob={target}&lastmod_end=-1",
+        )
+        summary["malformed size filter"] = sorted(as_json(
+            "GET", f"{root}/fs/disk?glob={target}&size_max=bad", 400,
+        ))
+        download = urllib.parse.urlencode({"filename": "cut α.ts"})
+        summary["download filename"] = call("GET", f"{fspath}?{download}")[0].get("Content-Disposition")
         headers, body = call("GET", fspath, 206, extra={"Range": "bytes=2-5"})
         summary["range"] = (body, headers.get("Content-Range"))
-        call("PUT", fspath, 204, b"replacement", True)
+        replacement, _ = call("PUT", fspath, 204, b"replacement", True)
+        summary["replacement location"] = replacement.get("Content-Location")
         summary["replacement"] = call("GET", fspath)[1]
         summary["alias create"] = as_json("POST", f"{root}/alias", 200, rule)
         try:
@@ -65,6 +93,25 @@ def snapshot(origin, username, password, name):
     finally:
         summary["remove"] = call("DELETE", fspath)[1]
     summary["missing error"] = sorted(as_json("GET", fspath, 404).keys())
+    directory = f"/{name}/"
+    fixed = directory + "one.ts"
+    nested = directory + "nested/two.ts"
+    for path, data in ((fixed, b"fixture"), (nested, b"larger fixture")):
+        call("PUT", f"{root}/fs/disk{path}", 201, data, True)
+    storage = f"{root}/fs/disk"
+    all_files = urllib.parse.urlencode({"glob": directory + "**"})
+    summary["newest-first selection"] = [row["name"] for row in as_json(
+        "GET", f"{storage}?{all_files}&order=desc",
+    )]
+    summary["largest-first selection"] = [row["name"] for row in as_json(
+        "GET", f"{storage}?{all_files}&sort=size&order=desc",
+    )]
+    glob = urllib.parse.urlencode({"glob": directory + "*.ts"})
+    summary["single-directory glob"] = [row["name"] for row in as_json("GET", f"{storage}?{glob}")]
+    summary["single-directory bulk deletion"] = as_json("DELETE", f"{storage}?{glob}&size_max=0")
+    recursive = urllib.parse.urlencode({"glob": directory + "**/*.ts", "sort": "name"})
+    summary["recursive glob"] = [row["name"] for row in as_json("GET", f"{storage}?{recursive}")]
+    summary["recursive bulk deletion"] = as_json("DELETE", f"{storage}?{recursive}")
     return summary
 
 

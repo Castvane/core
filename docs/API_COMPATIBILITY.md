@@ -112,6 +112,8 @@ The process, media and operations rows are available with the limits recorded in
 
 See the [media API matrix](PHASE_3_STATUS.md#rest-api) for methods, query fields, storage and alias contracts, feature gates, media mounts and known interoperability limits.
 
+Storage writes on the v3 file route return a path-only `Content-Location`. The Go reference includes the request query string. Castvane omits it so request parameters are never echoed in the response header. The API supports single-part and bounded multipart byte ranges. The pinned Go server returns 501 for multipart ranges.
+
 ## Metrics
 
 The authenticated `GET /api/v3/metrics` catalog lists available metric families and their label names. `POST /api/v3/metrics` accepts metric names or name globs and optional label filters. Label values use regular expressions, with glob support for patterns such as `*`. An absent or null label map applies no filters. An absent, null, or empty metric list returns an empty current result. The response includes the configured sampling and retention durations and emits `[unix_seconds, value]` pairs with values rounded to three decimal places. REST uses null for an unlabelled series. GraphQL uses an empty object.

@@ -122,9 +122,15 @@ async fn disk_http_range_head_alias_and_interrupted_atomic_publication() {
     let fixture = Fixture::open(&dir, &[("CORE_STORAGE_DISK_MAX_SIZE_MBYTES", "1")]).await;
     let put = "/api/v3/fs/disk/live/part.ts";
     let get = "/live/part.ts";
-    fixture
-        .expect(201, "PUT", put, Body::from("0123456789"))
+    let (created, _) = fixture
+        .expect(
+            201,
+            "PUT",
+            &format!("{put}?ignored=fixture"),
+            Body::from("0123456789"),
+        )
         .await;
+    assert_eq!(created["content-location"], put);
     let (headers, _) = fixture.expect(200, "GET", get, Body::empty()).await;
     assert_eq!(headers["content-type"], "video/MP2T");
     assert!(
@@ -137,6 +143,25 @@ async fn disk_http_range_head_alias_and_interrupted_atomic_publication() {
     let (headers, empty) = fixture.expect(200, "HEAD", get, Body::empty()).await;
     assert_eq!(headers["content-length"], "10");
     assert!(empty.is_empty());
+    let head = fixture
+        .request("HEAD", put, &[("range", "bytes=2-5")], Body::empty())
+        .await;
+    assert_eq!(head.status(), 206);
+    assert_eq!(head.headers()["content-length"], "4");
+    assert_eq!(head.headers()["content-range"], "bytes 2-5/10");
+    assert!(to_bytes(head.into_body(), 32).await.unwrap().is_empty());
+    let (download, _) = fixture
+        .expect(
+            200,
+            "GET",
+            &format!("{put}?filename=cut%20%CE%B1.ts"),
+            Body::empty(),
+        )
+        .await;
+    assert_eq!(
+        download["content-disposition"],
+        "attachment; filename*=UTF-8''cut%20%CE%B1.ts"
+    );
     let response = fixture
         .request("GET", get, &[("range", "bytes=2-5")], Body::empty())
         .await;
@@ -242,6 +267,36 @@ async fn disk_http_range_head_alias_and_interrupted_atomic_publication() {
         "0123456789"
     );
     fixture.expect(200, "DELETE", put, Body::empty()).await;
+    fixture.close().await;
+}
+
+#[tokio::test]
+async fn storage_glob_and_size_filters_preserve_unmatched_subdirectories() {
+    let dir = TempDir::new().unwrap();
+    let fixture = Fixture::open(&dir, &[]).await;
+    for path in ["level/short.ts", "level/nested/segment.ts"] {
+        fixture
+            .expect(
+                201,
+                "PUT",
+                &format!("/api/v3/fs/disk/{path}"),
+                Body::from("data"),
+            )
+            .await;
+    }
+    let top = "/api/v3/fs/disk?glob=/level/*.ts&size_min=-1&size_max=0";
+    let items = fixture.json(200, "GET", top, None).await;
+    assert_eq!(items.as_array().unwrap().len(), 1);
+    assert_eq!(items[0]["name"], "/level/short.ts");
+    assert_eq!(
+        fixture.json(200, "DELETE", top, None).await,
+        json!(["/level/short.ts"])
+    );
+    let nested = fixture
+        .json(200, "GET", "/api/v3/fs/disk?glob=/level/**/*.ts", None)
+        .await;
+    assert_eq!(nested.as_array().unwrap().len(), 1);
+    assert_eq!(nested[0]["name"], "/level/nested/segment.ts");
     fixture.close().await;
 }
 

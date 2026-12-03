@@ -2,8 +2,8 @@ use std::{collections::BTreeMap, sync::Arc};
 
 use axum::{
     Extension, Json, Router,
-    extract::{Path, Request, State},
-    http::{StatusCode, Uri},
+    extract::{OriginalUri, Path, Request, State},
+    http::{StatusCode, Uri, header},
     response::{IntoResponse, Response},
     routing::{get, put},
 };
@@ -172,7 +172,7 @@ pub(crate) async fn select(
         .map(|v| glob::Pattern::new(v.trim_start_matches('/')))
         .transpose()
         .map_err(|_| Error::Invalid)?;
-    let number = |name: &str| -> Result<Option<u64>, ApiError> {
+    let number = |name: &str| -> Result<Option<i64>, ApiError> {
         query_uri(uri, name)
             .filter(|v| !v.is_empty())
             .map(|value| {
@@ -182,25 +182,34 @@ pub(crate) async fn select(
             })
             .transpose()
     };
-    let min = number("size_min")?;
-    let max = number("size_max")?;
-    let from = number("lastmod_start")?;
-    let to = number("lastmod_end")?;
+    // The legacy API uses non-positive sizes to leave the bound open.
+    let min = number("size_min")?
+        .filter(|&value| value > 0)
+        .map(|value| value as u64);
+    let max = number("size_max")?
+        .filter(|&value| value > 0)
+        .map(|value| value as u64);
+    let from = number("lastmod_start")?.map(i128::from);
+    let to = number("lastmod_end")?.map(i128::from);
+    let matching = glob::MatchOptions {
+        require_literal_separator: true,
+        ..glob::MatchOptions::new()
+    };
     let mut items = mount.backend.list().await?;
     items.retain(|meta| {
+        let modified = i128::from(now_secs(meta.modified));
         pattern
             .as_ref()
-            .is_none_or(|p| p.matches(meta.key.as_str()))
+            .is_none_or(|p| p.matches_with(meta.key.as_str(), matching))
             && min.is_none_or(|n| meta.size >= n)
             && max.is_none_or(|n| meta.size <= n)
-            && from.is_none_or(|n| now_secs(meta.modified) >= n)
-            && to.is_none_or(|n| now_secs(meta.modified) <= n)
+            && from.is_none_or(|n| modified >= n)
+            && to.is_none_or(|n| modified <= n)
     });
     match query_uri(uri, "sort").as_deref() {
         Some("size") => items.sort_by_key(|m| m.size),
-        Some("lastmod") => items.sort_by_key(|m| m.modified),
         Some("name") => items.sort_by(|a, b| a.key.cmp(&b.key)),
-        _ => {}
+        _ => items.sort_by_key(|m| m.modified),
     }
     if query_uri(uri, "order").as_deref() == Some("desc") {
         items.reverse();
@@ -216,7 +225,12 @@ async fn delete_many(
     let mount = app.media.get(&storage)?;
     let mut deleted = Vec::new();
     for item in select(mount, request.uri(), true).await? {
-        mount.backend.delete(&item.key).await?;
+        // A concurrent replacement may no longer match the selected size or date filters.
+        match mount.backend.delete_unchanged(&item).await {
+            Ok(()) => {}
+            Err(Error::Changed | Error::Missing) => continue,
+            Err(error) => return Err(error.into()),
+        }
         let name = format!("/{}", item.key.as_str());
         app.ops.emit("media", "remove", &name, &storage);
         deleted.push(name);
@@ -246,11 +260,13 @@ async fn get_file(
 async fn put_file(
     State(app): State<Arc<App>>,
     Path((storage, path)): Path<(String, String)>,
+    OriginalUri(uri): OriginalUri,
     request: Request,
 ) -> Result<Response, ApiError> {
     let mount = app.media.get(&storage)?;
     let key = Key::parse(&path)?;
-    let response = media_http::write(&app.media, mount, &key, request.into_body()).await?;
+    let mut response = media_http::write(&app.media, mount, &key, request.into_body()).await?;
+    media_http::add(response.headers_mut(), header::CONTENT_LOCATION, uri.path());
     app.ops.emit(
         "media",
         if response.status() == StatusCode::CREATED {

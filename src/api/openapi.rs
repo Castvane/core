@@ -422,10 +422,11 @@ fn media_paths(spec: &mut Value) {
         ("/fs/{storage}", &["get", "delete"][..], listing, ""),
         (
             "/fs/{storage}/{path}",
-            &["get", "head", "delete"][..],
-            &[][..],
+            &["get", "head"][..],
+            &["filename"][..],
             "",
         ),
+        ("/fs/{storage}/{path}", &["delete"][..], &[][..], ""),
         ("/fs/{storage}/{path}", &["put"][..], &[][..], "binary"),
         ("/rtmp", &["get"][..], &[][..], ""),
         ("/rtmp/channels", &["get"][..], &[][..], ""),
@@ -489,8 +490,19 @@ fn media_paths(spec: &mut Value) {
             .filter(|name| path.contains(&format!("{{{name}}}")))
             .map(|name| json!({"name":name,"in":"path","required":true,"schema":{"type":"string"}}))
             .chain(query.iter().map(|name| {
+                let schema = match *name {
+                    "size_min" | "size_max" => {
+                        json!({"type":"integer","format":"int64","default":0,
+                        "description":"Values at or below zero leave the bound open."})
+                    }
+                    "lastmod_start" | "lastmod_end" => json!({"type":"integer","format":"int64",
+                        "description":"Inclusive Unix seconds."}),
+                    "filename" => json!({"type":"string","maxLength":255,
+                        "description":"Attachment name encoded using RFC 8187."}),
+                    _ => json!({"type":"string"}),
+                };
                 json!({"name":name,"in":"query","required":path=="/alias/rule",
-                "schema":{"type":"string"}})
+                "schema":schema})
             }))
             .collect::<Vec<_>>();
         for method in methods {
@@ -529,12 +541,22 @@ fn media_paths(spec: &mut Value) {
             }
             if path.ends_with("/{path}") {
                 if matches!(*method, "get" | "head") {
+                    operation["responses"]["200"]["headers"]["Content-Disposition"] = json!({
+                        "description":"RFC 8187 attachment name when filename is supplied",
+                        "schema":{"type":"string"}
+                    });
                     operation["responses"]["206"] = json!({"description":"Partial content"});
-                    operation["responses"]["304"] = json!({"description":"Not modified"});
                     operation["responses"]["416"] = json!({"description":"Range not satisfiable"});
+                    operation["responses"]["304"] = json!({"description":"Not modified"});
                 } else if *method == "put" {
                     operation["responses"]["201"] = json!({"description":"Created"});
                     operation["responses"]["204"] = json!({"description":"Replaced"});
+                    for code in ["201", "204"] {
+                        operation["responses"][code]["headers"]["Content-Location"] = json!({
+                            "description":"Published file API path",
+                            "schema":{"type":"string"}
+                        });
+                    }
                     operation["responses"]["507"] = error();
                 }
             }

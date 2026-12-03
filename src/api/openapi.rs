@@ -942,6 +942,7 @@ fn cluster_paths(spec: &mut Value) {
         operation["responses"]["200"] = local["responses"]["200"].clone();
     }
     cluster_iam_paths(spec);
+    cluster_store_paths(spec);
     spec["components"]["schemas"]["ClusterAssignmentMap"] = json!({
         "type":"object","additionalProperties":{"type":"string","pattern":"^[1-9][0-9]*$"},
         "description":"Node IDs keyed by process ID followed by @ and domain."
@@ -1035,18 +1036,26 @@ fn cluster_paths(spec: &mut Value) {
 
     let relocation = &mut spec["paths"]["/api/v3/cluster/reallocation"]["put"];
     relocation["description"] = json!(
-        "Change or preview process placement on the leader. A preview uses recent telemetry and committed reservations, and does not write or reserve resources."
+        "Change or preview process placement on the leader. A native preview uses recent telemetry and committed reservations. Legacy batches accept up to 32 process IDs, validate them before submission and use separate conditional Raft entries. A failed batch may have committed some entries. Inspect current state before retrying."
     );
     relocation["requestBody"] = json!({"required":true,"content":{"application/json":{
-        "schema":{"type":"object","required":["id"],"properties":{
+        "schema":{"oneOf":[{"type":"object","required":["id"],"properties":{
             "id":{"type":"string"},"node":{"type":["integer","null"],"minimum":1},
             "dry_run":{"type":"boolean","default":false}
-        }},"example":{"id":"video","node":2,"dry_run":true}
+        }},{"type":"array","maxItems":32,"items":{
+            "type":"object","required":["target_node_id","process_ids"],"properties":{
+                "target_node_id":{"type":"string","pattern":"^[0-9]*$",
+                    "description":"Numeric Castvane node ID. An empty value selects an eligible alternate for an assigned process."},
+                "process_ids":{"type":"array","maxItems":32,"items":{"type":"object","required":["id"],
+                    "properties":{"id":{"type":"string"},"domain":{"type":"string","default":""}}}}
+            }
+        }}]},"example":{"id":"video","node":2,"dry_run":true}
     }}});
     relocation["responses"]["200"] = json!({"description":"Placement saved or preview returned",
         "content":{"application/json":{"schema":{"oneOf":[{"const":"OK"},{
-            "type":"object","required":["id","requested_node","current_node","desired","revision","eligible_nodes"],
+            "type":"object","required":["id","requested_node","configured_node","current_node","desired","revision","eligible_nodes"],
             "properties":{"id":{"type":"string"},"requested_node":{"type":["integer","null"]},
+                "configured_node":{"type":["integer","null"],"description":"Currently committed destination requirement."},
                 "current_node":{"type":["integer","null"]},"desired":{"type":"boolean"},"revision":{"type":"integer"},
                 "eligible_nodes":{"type":"array","items":{"type":"integer"}}}
         }]}}}
@@ -1144,6 +1153,45 @@ fn cluster_paths(spec: &mut Value) {
         }}}}
     });
     files["responses"]["507"] = error();
+}
+
+fn cluster_store_paths(spec: &mut Value) {
+    let snapshot = &mut spec["paths"]["/api/v3/cluster/snapshot"]["get"];
+    snapshot["description"] = json!(
+        "Read Raft snapshot metadata from the leader with quorum. Use a private member backup for restore data."
+    );
+    snapshot["responses"]["200"]["content"] = json!({"application/json":{"schema":{
+        "type":"object","required":["snapshot_index","applied_index"],
+        "properties":{"snapshot_index":{"type":["integer","null"],"minimum":0},
+            "applied_index":{"type":["integer","null"],"minimum":0}}
+    }}});
+    let kv = &mut spec["paths"]["/api/v3/cluster/db/kv"]["get"];
+    kv["description"] = json!(
+        "List committed values on the leader. The native format includes revisions. The legacy format presents string values and a zero date for the unavailable update timestamp."
+    );
+    kv["parameters"] = json!([store_format_parameter()]);
+    kv["responses"]["200"]["content"] = json!({"application/json":{"schema":{"type":"object",
+        "additionalProperties":{"oneOf":[
+            {"type":"object","required":["revision","value"],"properties":{"revision":{"type":"integer"},"value":{}}},
+            {"type":"object","required":["updated_at","value"],"properties":{
+                "updated_at":{"type":"string","format":"date-time"},"value":{"type":"string"}}}
+        ]}
+    }}});
+    let locks = &mut spec["paths"]["/api/v3/cluster/db/locks"]["get"];
+    locks["description"] = json!(
+        "List unexpired locks on the leader. The legacy format returns lock names and expiry dates. The native format includes lease owner and token."
+    );
+    locks["parameters"] = json!([store_format_parameter()]);
+    locks["responses"]["200"]["content"] = json!({"application/json":{"schema":{"oneOf":[
+        {"type":"object","additionalProperties":{"type":"object","required":["owner","token","expires_ms"],
+            "properties":{"owner":{"type":"integer"},"token":{"type":"integer"},"expires_ms":{"type":"integer"}}}},
+        {"type":"array","items":{"type":"object","required":["name","valid_until"],
+            "properties":{"name":{"type":"string"},"valid_until":{"type":"string","format":"date-time"}}}}
+    ]}}});
+}
+
+fn store_format_parameter() -> Value {
+    json!({"name":"format","in":"query","schema":{"type":"string","enum":["native","legacy"],"default":"native"}})
 }
 
 fn cluster_iam_paths(spec: &mut Value) {

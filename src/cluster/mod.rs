@@ -12,11 +12,12 @@ use std::{
     time::Duration,
 };
 
+use futures_util::TryStreamExt;
 use openraft::{
     Precondition, ServerState,
     alias::LogIdOf,
     impls::{BasicNode, ChangeMembers},
-    raft::ReadPolicy,
+    raft::{ReadPolicy, WriteOption},
     rt::{Instant as _, WatchReceiver},
 };
 use rustls::pki_types::{CertificateDer, pem::PemObject};
@@ -454,6 +455,36 @@ impl Cluster {
             Applied::Invalid => Err(Failure::Invalid),
             Applied::Full => Err(Failure::Full),
         }
+    }
+
+    pub(crate) async fn write_batch(&self, actions: Vec<Action>) -> Result<(), Failure> {
+        let count = actions.len();
+        if count == 0 {
+            return Ok(());
+        }
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let commands = actions
+                .into_iter()
+                .map(|action| Command { version: 1, action });
+            let mut replies = self
+                .raft
+                .client_write_many(commands, WriteOption::default())
+                .await
+                .map_err(|_| Failure::Unavailable)?;
+            // Separate log entries can partially apply on conflicts or a leadership change.
+            let mut updated = 0;
+            while let Some(reply) = replies.try_next().await.map_err(|_| Failure::Uncertain)? {
+                if matches!(reply, Ok(reply) if matches!(reply.response, Applied::Updated(_))) {
+                    updated += 1;
+                }
+            }
+            if updated != count {
+                return Err(Failure::Uncertain);
+            }
+            Ok(())
+        })
+        .await
+        .map_err(|_| Failure::Uncertain)?
     }
 
     pub fn about(&self) -> Value {

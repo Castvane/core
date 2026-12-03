@@ -3,6 +3,7 @@
 
 import argparse
 from contextlib import ExitStack
+from datetime import datetime
 from http.client import HTTPConnection
 import json
 import os
@@ -218,7 +219,74 @@ def media_running(node, owner=None):
             and (owner is None or value["assignment"]["node"] == owner) and value)
 
 
-def exercise(binary, root, upgrade_from=None):
+def compare_go_cluster(reference, directory, leader):
+    directory.mkdir()
+    api, raft = ports(2)
+    environment = {
+        "PATH": os.environ["PATH"],
+        "HOME": str(directory),
+        "CORE_ADDRESS": f"127.0.0.1:{api}",
+        "CORE_CLUSTER_ADDRESS": f"127.0.0.1:{raft}",
+        "CORE_CLUSTER_ENABLE": "true",
+        "CORE_CLUSTER_STARTUP_TIMEOUT_SEC": "8",
+        "CORE_HOST_AUTO": "false",
+        "CORE_UPDATE_CHECK": "false",
+        "CORE_API_AUTH_ENABLE": "true",
+        "CORE_API_AUTH_DISABLE_LOCALHOST": "false",
+        "CORE_API_AUTH_USERNAME": "admin",
+        "CORE_API_AUTH_PASSWORD": PASSWORD,
+        "CORE_STORAGE_DISK_DIR": str(directory / "media"),
+    }
+
+    def request(method, path, payload=None, token=None):
+        headers = {"Authorization": f"Bearer {token}"} if token else {}
+        if payload is not None:
+            headers["Content-Type"] = "application/json"
+        conn = HTTPConnection("127.0.0.1", api, timeout=4)
+        try:
+            conn.request(method, path, None if payload is None else json.dumps(payload), headers)
+            reply = conn.getresponse()
+            return reply.status, reply.headers.get_content_type(), json.loads(reply.read(262144))
+        finally:
+            conn.close()
+
+    with (directory / "output.log").open("wb") as log:
+        process = subprocess.Popen([reference], cwd=directory, env=environment, stdout=log, stderr=log)
+        try:
+            _, _, login = eventually(
+                lambda: request("POST", "/api/login", {"username": "admin", "password": PASSWORD}),
+                "reference API did not start",
+            )
+            token = login["access_token"]
+            prefix = "/api/v3/cluster"
+            eventually(lambda: request("GET", prefix + "/healthy", token=token) == (200, "application/json", True),
+                       "reference cluster did not elect a leader")
+            for method, path, payload in (
+                ("GET", "/db/kv?format=legacy", None),
+                ("GET", "/db/locks?format=legacy", None),
+                ("PUT", "/reallocation", []),
+            ):
+                status, kind, value = request(method, prefix + path, payload, token)
+                assert (status, kind) == (200, "application/json")
+                assert leader.request(method, prefix + path, payload) == (status, value)
+            code, _, _ = request("GET", prefix + "/db/locks?format=legacy")
+            assert code in (401, 403)
+            assert leader.request("GET", prefix + "/db/locks?format=legacy", auth=False)[0] == code
+            status, kind, snapshot = request("GET", prefix + "/snapshot", token=token)
+            assert (status, kind) == (200, "application/octet-stream") and set(snapshot) == {"Data", "Metadata"}
+            assert set(leader.call("GET", "/snapshot")) == {"snapshot_index", "applied_index"}
+            print("Matched four isolated Go cluster contracts and confirmed the snapshot format difference.", flush=True)
+        finally:
+            if process.poll() is None:
+                process.terminate()
+                try:
+                    process.wait(timeout=10)
+                except subprocess.TimeoutExpired:
+                    process.kill()
+                    process.wait()
+
+
+def exercise(binary, root, upgrade_from=None, go_reference=None):
     ids = (1, 2, 3, 4)
     certificates(root, (*ids, 5))
     assigned_ports = ports(9)
@@ -261,6 +329,8 @@ def exercise(binary, root, upgrade_from=None):
             node.start()
         leader_node = eventually(leader, "Raft did not elect a quorum-backed leader")
         assert leader_node.request("GET", "/api/v3/cluster", auth=False)[0] in (401, 403)
+        if go_reference is not None:
+            compare_go_cluster(go_reference, root / "go-reference", leader_node)
         if upgrade_from is not None:
             leader_node.call("PUT", "/db/kv/pre-upgrade", {"value": "retained"})
             for index in range(68):
@@ -305,12 +375,34 @@ def exercise(binary, root, upgrade_from=None):
                 assert b"403 Forbidden" in peer.recv(1024)
 
         started = time.monotonic()
+        if upgrade_from is None:
+            assert leader_node.call("GET", "/db/kv?format=legacy") == {}
+        assert leader_node.call("GET", "/db/locks?format=legacy") == []
+        assert leader_node.call("PUT", "/reallocation", []) == "OK"
         first = leader_node.call("PUT", "/db/kv/fixture", {"value": "initial", "expected": 0})
         leader_node.call("PUT", "/db/kv/fixture", {"value": "stale", "expected": 0}, expected=409)
         assert leader_node.call("GET", "/db/kv/fixture")["revision"] == first["revision"]
+        leader_node.call("PUT", "/db/kv/legacy-object", {"value": {"nested": True}})
+        assert leader_node.call("GET", "/db/kv?format=native")["fixture"]["revision"] == first["revision"]
+        legacy = leader_node.call("GET", "/db/kv?format=legacy")
+        assert legacy["fixture"] == {"value": "initial", "updated_at": "0001-01-01T00:00:00Z"}
+        assert json.loads(legacy["legacy-object"]["value"]) == {"nested": True}
+        assert leader_node.call("GET", "/db/kv?format=bogus", expected=400)["code"] == 400
+        assert leader_node.call("DELETE", "/db/kv/fixture?expected=bogus", expected=400)["code"] == 400
         lock = leader_node.call("PUT", "/db/locks/job", {"owner": 1, "ttl_ms": 10000})
+        native_lock = leader_node.call("GET", "/db/locks")["job"]
+        assert native_lock == {"owner": 1, **lock}
+        legacy_lock, = leader_node.call("GET", "/db/locks?format=legacy")
+        assert legacy_lock.keys() == {"name", "valid_until"} and legacy_lock["name"] == "job"
+        expiry = datetime.fromisoformat(legacy_lock["valid_until"])
+        assert round(expiry.timestamp() * 1000) == lock["expires_ms"]
+        assert leader_node.call("DELETE", "/db/locks/job?owner=invalid", expected=400)["code"] == 400
         leader_node.call("PUT", "/db/locks/job", {"owner": 2, "ttl_ms": 10000}, expected=409)
         leader_node.call("DELETE", f"/db/locks/job?owner=1&token={lock['token']}")
+        assert leader_node.call("GET", "/db/locks?format=legacy") == []
+        leader_node.call("PUT", "/db/locks/short", {"owner": 1, "ttl_ms": 1})
+        eventually(lambda: leader_node.call("GET", "/db/locks?format=legacy") == [],
+                   "legacy lock view included an expired lease")
         for idx in range(72):
             leader_node.call("PUT", f"/db/kv/checkpoint-{idx}", {"value": idx, "expected": 0})
         print(f"72 durable writes plus CAS and lock checks {time.monotonic() - started:.3f}s", flush=True)
@@ -460,11 +552,12 @@ def exercise(binary, root, upgrade_from=None):
         assert not (worker.directory / "media" / "timed-out.bin").exists()
 
         started = time.monotonic()
-        leader_node.call("POST", "/process", {
+        video_config = {
             "id": "video", "autostart": True, "placement": {"preferred": 4},
             "input": [{"id": "input", "address": "testsrc2=size=64x64:rate=10", "options": ["-re", "-f", "lavfi"]}],
             "output": [{"id": "output", "address": "-", "options": ["-threads", "1", "-f", "null"]}],
-        })
+        }
+        leader_node.call("POST", "/process", video_config)
         original = eventually(lambda: media_running(leader_node, 4), "learner never ran FFmpeg")
         jobs = leader_node.call("GET", "/node/4/process?id=video&filter=state")
         assert len(jobs) == 1 and jobs[0]["id"] == "video"
@@ -514,7 +607,29 @@ def exercise(binary, root, upgrade_from=None):
         })["eligible_nodes"] == []
         leader_node.call("PUT", "/reallocation", {"id": "video", "node": 9999, "dry_run": True}, expected=400)
         leader_node.call("PUT", "/reallocation", {"id": "absent", "node": 2, "dry_run": True}, expected=404)
-        leader_node.call("PUT", "/reallocation", {"id": "video", "node": 2})
+        leader_node.call("POST", "/process", {**video_config, "id": "standby", "autostart": False})
+        legacy_request = [{"target_node_id": "2", "process_ids": [{"id": "video"}, {"id": "standby"}]}]
+        assert leader_node.request("PUT", "/api/v3/cluster/reallocation", legacy_request, auth=False)[0] in (401, 403)
+        invalid = [{"target_node_id": "2", "process_ids": [{"id": "video"}, {"id": "zz-missing"}]}]
+        assert leader_node.call("PUT", "/reallocation", invalid, expected=404)["code"] == 404
+        assert leader_node.call("PUT", "/reallocation", {
+            "id": "video", "node": 2, "dry_run": True,
+        })["revision"] == preview["revision"]
+        wrong_domain = [{"target_node_id": "2", "process_ids": [{"id": "video", "domain": "other"}]}]
+        leader_node.call("PUT", "/reallocation", wrong_domain, expected=404)
+        oversized = [{"target_node_id": "2", "process_ids": [{"id": "video"}] * 33}]
+        assert leader_node.call("PUT", "/reallocation", oversized, expected=400)["code"] == 400
+        assert leader_node.call("PUT", "/reallocation", legacy_request) == "OK"
+        relocated = leader_node.call("PUT", "/reallocation", {"id": "video", "dry_run": True})
+        assert relocated["revision"] > preview["revision"] and relocated["configured_node"] == 2
+        assert leader_node.call("PUT", "/reallocation", {
+            "id": "standby", "dry_run": True,
+        })["configured_node"] == 2
+        assert leader_node.call("PUT", "/reallocation", legacy_request) == "OK"
+        assert leader_node.call("PUT", "/reallocation", {
+            "id": "video", "dry_run": True,
+        })["revision"] == relocated["revision"]
+        leader_node.call("DELETE", "/process/standby")
         moved = eventually(lambda: media_running(leader_node, 2), "explicit relocation did not converge")
         assert moved["assignment"]["epoch"] > original["assignment"]["epoch"]
         print(f"relocation {time.monotonic() - started:.3f}s", flush=True)
@@ -614,7 +729,11 @@ def exercise(binary, root, upgrade_from=None):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("binary", type=Path)
-    parser.add_argument("--upgrade-from", type=Path, help="start from the given prior version and upgrade voters sequentially")
+    modes = parser.add_mutually_exclusive_group()
+    modes.add_argument("--upgrade-from", type=Path, help="start from the given prior version and upgrade voters sequentially")
+    modes.add_argument("--go-reference", type=Path, help="compare selected v3 contracts with a disposable pinned Go cluster")
     args = parser.parse_args()
     with tempfile.TemporaryDirectory(prefix="castvane-cluster-") as work:
-        exercise(args.binary.resolve(strict=True), Path(work), args.upgrade_from.resolve(strict=True) if args.upgrade_from else None)
+        exercise(args.binary.resolve(strict=True), Path(work),
+                 args.upgrade_from.resolve(strict=True) if args.upgrade_from else None,
+                 args.go_reference.resolve(strict=True) if args.go_reference else None)

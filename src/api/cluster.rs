@@ -2,14 +2,17 @@ pub(super) mod iam;
 
 use openraft::rt::WatchReceiver;
 
-use std::{collections::BTreeSet, sync::Arc};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::Arc,
+};
 
 use axum::{
     Extension, Json, Router,
     body::Bytes,
     extract::{
         DefaultBodyLimit, Path, Query, State,
-        rejection::{BytesRejection, JsonRejection},
+        rejection::{BytesRejection, JsonRejection, QueryRejection},
     },
     http::{StatusCode, Uri},
     response::IntoResponse,
@@ -146,7 +149,7 @@ impl From<Failure> for ApiError {
             ),
             Failure::Uncertain => Self::Http(
                 StatusCode::SERVICE_UNAVAILABLE,
-                "cluster operation timed out, read the current revision before retrying",
+                "cluster operation outcome uncertain, read the current state before retrying",
             ),
         }
     }
@@ -169,6 +172,11 @@ fn authorized<'a>(app: &'a App, actor: &Identity) -> Result<&'a Cluster, ApiErro
 fn body<T>(data: Result<Json<T>, JsonRejection>) -> Result<T, ApiError> {
     data.map(|Json(value)| value)
         .map_err(|_| ApiError::bad_request("invalid cluster JSON"))
+}
+
+fn query<T>(data: Result<Query<T>, QueryRejection>) -> Result<T, ApiError> {
+    data.map(|Query(value)| value)
+        .map_err(|_| ApiError::bad_request("invalid cluster query"))
 }
 
 async fn about(State(app): StateArg, Extension(actor): Actor) -> Reply {
@@ -371,8 +379,41 @@ struct Revision {
     expected: Option<u64>,
 }
 
-async fn kv_list(State(app): StateArg, Extension(actor): Actor) -> Reply {
+#[derive(Default, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum StoreFormat {
+    #[default]
+    Native,
+    Legacy,
+}
+
+#[derive(Deserialize)]
+struct StoreQuery {
+    #[serde(default)]
+    format: StoreFormat,
+}
+
+async fn kv_list(
+    State(app): StateArg,
+    Extension(actor): Actor,
+    format: Result<Query<StoreQuery>, QueryRejection>,
+) -> Reply {
+    let format = query(format)?.format;
     let state = authorized(&app, &actor)?.committed().await?;
+    if matches!(format, StoreFormat::Legacy) {
+        let records = state.records(Collection::Kv).map(|(key, record)| {
+            let value = match &record.value {
+                Value::String(value) => value.clone(),
+                value => value.to_string(),
+            };
+            // The replicated KV record stores a log revision without a wall-clock timestamp.
+            (
+                key.clone(),
+                json!({"value":value,"updated_at":"0001-01-01T00:00:00Z"}),
+            )
+        });
+        return Ok(Json(Value::Object(records.collect())));
+    }
     Ok(Json(json!(
         state
             .records(Collection::Kv)
@@ -409,8 +450,9 @@ async fn kv_delete(
     State(app): StateArg,
     Extension(actor): Actor,
     Path(key): Path<String>,
-    Query(rev): Query<Revision>,
+    rev: Result<Query<Revision>, QueryRejection>,
 ) -> Reply {
+    let rev = query(rev)?;
     authorized(&app, &actor)?
         .write(Action::Delete {
             collection: Collection::Kv,
@@ -421,15 +463,36 @@ async fn kv_delete(
     Ok(Json(json!("OK")))
 }
 
-async fn locks(State(app): StateArg, Extension(actor): Actor) -> Reply {
+async fn locks(
+    State(app): StateArg,
+    Extension(actor): Actor,
+    format: Result<Query<StoreQuery>, QueryRejection>,
+) -> Reply {
+    let format = query(format)?.format;
     let state = authorized(&app, &actor)?.committed().await?;
-    let now = super::cluster::millis();
+    let now = millis();
+    let active = state
+        .locks
+        .into_iter()
+        .filter(|(_, lease)| lease.expires_ms > now);
+    if matches!(format, StoreFormat::Legacy) {
+        let locks = active.map(|(name, lease)| {
+            let valid_until = time::OffsetDateTime::from_unix_timestamp_nanos(
+                i128::from(lease.expires_ms) * 1_000_000,
+            )
+            .ok()
+            .and_then(|expiry| {
+                expiry
+                    .format(&time::format_description::well_known::Rfc3339)
+                    .ok()
+            })
+            .ok_or(ApiError::Internal("cluster lock expiry"))?;
+            Ok(json!({"name":name,"valid_until":valid_until}))
+        });
+        return Ok(Json(Value::Array(locks.collect::<Result<_, ApiError>>()?)));
+    }
     Ok(Json(json!(
-        state
-            .locks
-            .into_iter()
-            .filter(|(_, lease)| lease.expires_ms > now)
-            .collect::<std::collections::BTreeMap<_, _>>()
+        active.collect::<std::collections::BTreeMap<_, _>>()
     )))
 }
 
@@ -474,8 +537,9 @@ async fn unlock(
     State(app): StateArg,
     Extension(actor): Actor,
     Path(key): Path<String>,
-    Query(input): Query<Unlock>,
+    input: Result<Query<Unlock>, QueryRejection>,
 ) -> Reply {
+    let input = query(input)?;
     authorized(&app, &actor)?
         .write(Action::Unlock {
             key,
@@ -648,21 +712,23 @@ async fn process_config(
     Ok(Json(job.config))
 }
 
-async fn save_job(cluster: &Cluster, key: String, mut job: Job, expected: u64) -> Reply {
+async fn save_job(cluster: &Cluster, key: String, job: Job, expected: u64) -> Reply {
+    let config = job.config.clone();
+    cluster.write(job_update(key, job, expected)).await?;
+    Ok(Json(config))
+}
+
+fn job_update(key: String, mut job: Job, expected: u64) -> Action {
     job.updated_at = crate::engine::unix_now();
     if expected == 0 {
         job.created_at = job.updated_at;
     }
-    let config = job.config.clone();
-    cluster
-        .write(Action::Put {
-            collection: Collection::Process,
-            key,
-            value: json!(job),
-            expected: Some(expected),
-        })
-        .await?;
-    Ok(Json(config))
+    Action::Put {
+        collection: Collection::Process,
+        key,
+        value: json!(job),
+        expected: Some(expected),
+    }
 }
 
 async fn process_add(
@@ -875,13 +941,36 @@ struct Relocation {
     dry_run: bool,
 }
 
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum RelocationRequest {
+    Native(Relocation),
+    Legacy(Vec<LegacyRelocation>),
+}
+
+#[derive(Deserialize)]
+struct LegacyRelocation {
+    target_node_id: String,
+    process_ids: Vec<LegacyProcessId>,
+}
+
+#[derive(Deserialize)]
+struct LegacyProcessId {
+    id: String,
+    #[serde(default)]
+    domain: String,
+}
+
 async fn relocate(
     State(app): StateArg,
     Extension(actor): Actor,
-    data: Result<Json<Relocation>, JsonRejection>,
+    data: Result<Json<RelocationRequest>, JsonRejection>,
 ) -> Reply {
     let cluster = authorized(&app, &actor)?;
-    let relocation = body(data)?;
+    let relocation = match body(data)? {
+        RelocationRequest::Native(relocation) => relocation,
+        RelocationRequest::Legacy(groups) => return relocate_legacy(cluster, groups).await,
+    };
     if relocation
         .node
         .is_some_and(|node| !cluster.peers.contains_key(&node))
@@ -893,6 +982,7 @@ async fn relocate(
         .get(Collection::Process, &relocation.id)
         .ok_or(Failure::Missing)?;
     let mut job: Job = serde_json::from_value(record.value.clone())?;
+    let configured_node = job.requirements.node;
     job.requirements.node = relocation.node;
     if relocation.dry_run {
         let eligible_nodes = cluster
@@ -901,6 +991,7 @@ async fn relocate(
         return Ok(Json(json!({
             "id":relocation.id,
             "requested_node":relocation.node,
+            "configured_node":configured_node,
             "current_node":job.assignment.map(|assignment|assignment.node),
             "desired":job.desired,
             "revision":record.revision,
@@ -908,6 +999,72 @@ async fn relocate(
         })));
     }
     let _ = save_job(cluster, relocation.id, job, record.revision).await?;
+    Ok(Json(json!("OK")))
+}
+
+async fn relocate_legacy(cluster: &Cluster, groups: Vec<LegacyRelocation>) -> Reply {
+    const MAX_RELOCATIONS: usize = 32;
+    if groups.len() > MAX_RELOCATIONS
+        || groups
+            .iter()
+            .map(|group| group.process_ids.len())
+            .sum::<usize>()
+            > MAX_RELOCATIONS
+    {
+        return Err(ApiError::bad_request(
+            "relocation supports up to 32 entries",
+        ));
+    }
+    let mut requests = BTreeMap::new();
+    for group in groups {
+        let target = if group.target_node_id.is_empty() {
+            None
+        } else {
+            let id = group.target_node_id.parse().map_err(|_| Failure::Invalid)?;
+            if !cluster.peers.contains_key(&id) {
+                return Err(Failure::Invalid.into());
+            }
+            Some(id)
+        };
+        for process in group.process_ids {
+            let domain = if process.domain == "$none" {
+                String::new()
+            } else {
+                process.domain
+            };
+            requests.insert((process.id, domain), target);
+        }
+    }
+    let state = cluster.committed().await?;
+    let mut changes = Vec::with_capacity(requests.len());
+    for ((id, domain), mut target) in requests {
+        let record = state
+            .get(Collection::Process, &id)
+            .ok_or(Failure::Missing)?;
+        let mut job: Job = serde_json::from_value(record.value.clone())?;
+        let actual_domain = job.config["domain"].as_str().unwrap_or_default();
+        if actual_domain != domain && !(domain.is_empty() && actual_domain == "$none") {
+            return Err(Failure::Missing.into());
+        }
+        if target.is_none()
+            && let Some(source) = job.assignment.as_ref().map(|lease| lease.node)
+        {
+            let previous = job.requirements.node.take();
+            let candidates = cluster.relocation_candidates(&state, &id, &job).await;
+            target = Some(
+                candidates
+                    .into_iter()
+                    .find(|candidate| *candidate != source)
+                    .ok_or(Failure::Conflict)?,
+            );
+            job.requirements.node = previous;
+        }
+        if job.requirements.node != target {
+            job.requirements.node = target;
+            changes.push(job_update(id, job, record.revision));
+        }
+    }
+    cluster.write_batch(changes).await?;
     Ok(Json(json!("OK")))
 }
 

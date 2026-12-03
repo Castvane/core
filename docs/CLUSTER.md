@@ -57,6 +57,8 @@ Use `PUT /api/v3/cluster/node/{id}/fs` to copy or move between mounts on that me
 
 Send `PUT /api/v3/cluster/reallocation` to the current leader with the process ID, a numeric node ID (or `null` to consider automatic placement), and `dry_run: true`.
 
+For the legacy request shape, submit `[{"target_node_id":"2","process_ids":[{"id":"stream","domain":""}]}]`. The leader validates every process before submission. Each accepted change has its own conditional Raft entry. If the batch returns HTTP 503, use the native dry run to read `configured_node` and `current_node` before retrying. An empty `target_node_id` chooses an eligible alternate when the process already has an assignment.
+
 ```json
 {"id":"video","node":2,"dry_run":true}
 ```

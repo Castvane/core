@@ -122,6 +122,8 @@ bash scripts/test-differential.sh /path/to/pinned/go/core target/release/restrea
 
 The follow-up suite passed 75 checks across discovery, configuration, process control, storage, IAM, zones, event stream negotiation and the process-state metric descriptor.
 
+Run `python3 scripts/test-cluster.py /path/to/castvane --go-reference /path/to/pinned/go/core` to compare empty KV and lock lists, empty relocation requests and unauthenticated lock access. The fixture also checks the intentional snapshot format difference and exercises nonempty records and relocation on Castvane's isolated four-node cluster.
+
 ## Phase 6 documentation and GraphQL
 
 | Method and path | Request and access | Result |
@@ -140,12 +142,13 @@ All paths in this table are relative to `/api/v3/cluster`. The Go router only re
 
 | Reference method and path | Castvane behavior |
 | --- | --- |
-| GET `/snapshot` | Returns committed snapshot and applied indexes as nullable integers. Go's snapshot download has a different response contract. Use the Castvane member backup tool for restoration. |
+| GET `/snapshot` | Castvane returns `application/json` with nullable integer `snapshot_index` and `applied_index`. The pinned Go endpoint returns `application/octet-stream` with `Metadata` and base64 `Data`. Use the private Castvane member backup command for restore data. |
 | GET `/db/process`, `/db/process/{id}` | Committed configuration, desired state, and metadata. Single-process lookups support `domain`. Results enforce process read permissions. Live observations and reports are available from the assigned node. |
 | GET `/db/user`, `/db/user/{name}`, `/db/policies` | Committed IAM views with `domain`, credential redaction and a `Last-Modified` header. Policies are a flat array with an identity `name` on each rule. |
 | GET `/db/node` | Stored node inventory. State values are `online`, `maintenance` or `offline`. Earlier records without timestamps use the zero date. |
 | GET `/db/map/process` and `/db/map/reallocate` | Maps keyed by `id@domain` with string node IDs. The relocation map includes assignments with a pending destination. |
-| GET `/db/kv` and `/db/locks` | Available with Castvane record revisions and lease tokens. Response shapes differ from Go. |
+| GET `/db/kv?format=legacy` | Returns an object keyed by KV name, with string `value` and RFC3339 `updated_at` per entry. Castvane uses the zero date because Raft KV records retain a revision rather than a wall-clock timestamp. Non-string values use compact JSON strings. Empty result is `{}`. Default `format=native` preserves typed values and their revisions. |
+| GET `/db/locks?format=legacy` | Returns an array of active `name` and RFC3339 `valid_until` pairs. Empty result is `[]`. Default `format=native` returns a map including lease owners, tokens and expiration in milliseconds. Both views exclude expired leases. |
 | GET `/node/{id}/files` | Returns `last_update` and sorted file paths by storage name from the reachable member. Empty mounts are omitted. Optional unavailable mounts are skipped. |
 | GET `/node/{id}/process` | Returns the member's live process list with legacy `filter`, `reference`, `id` and glob filters. Castvane also supports `offset` and `limit`. |
 | GET `/fs/{storage}` | Aggregates legacy file metadata across reachable members. Supports `glob`, `sort` and `order` and retains duplicate paths from separate members. Castvane caps the response and reports unreachable members through `X-Castvane-Unavailable-Nodes`. |
@@ -156,6 +159,6 @@ All paths in this table are relative to `/api/v3/cluster`. The Go router only re
 | PUT `/transfer/{id}` | Transfers leadership to the specified numeric voter. Returns the legacy JSON string `"OK"` after the original leader observes that voter in charge. Requires an administrator on the leader with quorum and a writable API. Unknown nodes return 404, learners return 400, and unconfirmed transfers return 503. |
 | PUT `/leave` | Submit `{"id":"4"}` to the current leader to remove a drained voter or learner. An empty body targets the receiving leader, and Raft hands leadership off after committing the removal. Returns `"OK"`, 404 for unknown members, 409 for the last voter, an undrained member, or an outstanding assignment or incoming relocation. Requests to followers or a leader without quorum return 503. |
 | PUT `/iam/reload` | Returns `"OK"` after reading and validating committed identities and policies. Updates already take effect on the next authenticated request. |
-| PUT `/reallocation` | Accepts a JSON object with process `id` and numeric destination `node` or null. `dry_run: true` returns the current assignment, requested node, desired state, process revision and eligible nodes without writing. Existing Go clients must account for the Castvane placement contract. |
+| PUT `/reallocation` | Accepts the native object with process `id`, numeric destination `node` or null, and optional `dry_run`. Also accepts the legacy array of `target_node_id` and `process_ids` groups. Use known numeric Castvane IDs as strings. Each process entry has `id` and optional `domain`. An empty target selects an eligible alternate for an assigned process and returns 409 if none is available. The final request for a repeated process and domain wins. Empty array returns `"OK"`. Invalid input returns 400 and missing processes or mismatched domains return 404 before writes. The legacy form accepts up to 32 entries and uses persistent placement rules. A failed batch may have committed some entries. Inspect assignments before retrying after HTTP 503. |
 
 See the [cluster status](PHASE_5_STATUS.md) for implemented methods, feature conditions and gaps. The Go internal `/v1/*` endpoint family cannot join the Castvane RPC protocol.

@@ -40,6 +40,8 @@ Live playout status, reopen, source switching, and keyframe downloads use the pr
 
 Castvane retains the v3 `/stream` endpoint for switching sources. Upstream Go added a separate behavior that loops the current input's video GOP and audio. A future `/loop` route and the `loop_requested` and `loop_end` status fields depend on verified support in the Castvane FFmpeg control protocol. If Castvane retires source switching before stable, record the v3 contract change and update the first-party UI together. [Playout backlog](https://github.com/Castvane/core/issues/14)
 
+The Linux AMD64 build `9.1-castvane-655c1fd` passed both the standalone playout test and the four-node worker forwarding test. Both executables came from the published Alpine platform manifest `sha256:f5f37c4a0277611cde70d9f786a5597480534325b00cb8d849a8ee12408e6936`. The cluster fixture verified status, source switching, reopen, and JPEG keyframes with one FFmpeg PID. [Cluster test command](CLUSTER.md)
+
 Run the real playout integration test with the patched binaries installed:
 
 ```sh

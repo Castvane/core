@@ -161,6 +161,9 @@ class Node:
             environment["CORE_FFMPEG_BINARY"] = "/nonexistent/castvane-fixture-ffmpeg"
         if self.id == 4:
             environment["CORE_PLAYOUT_ENABLE"] = "true"
+            for name in ("FFMPEG", "FFPROBE"):
+                if override := os.environ.get(f"CASTVANE_TEST_{name}"):
+                    environment[f"CORE_{name}_BINARY"] = override
         with (self.directory / "output.log").open("ab") as log:
             self.process = subprocess.Popen([self.binary], cwd=self.directory, env=environment,
                                             stdout=log, stderr=log)
@@ -191,7 +194,9 @@ class Node:
         headers = {}
         if auth and self.token:
             headers["Authorization"] = f"Bearer {self.token}"
-        if payload is not None:
+        if isinstance(payload, bytes):
+            headers["Content-Type"] = "text/plain"
+        elif payload is not None:
             headers["Content-Type"] = "application/json"
             payload = json.dumps(payload)
         try:
@@ -219,6 +224,53 @@ def media_running(node, owner=None):
     return (status == 200 and value["exec"] == "running"
             and value["progress"]["frame"] > 0
             and (owner is None or value["assignment"]["node"] == owner) and value)
+
+
+def verify_worker_playout(leader, worker):
+    source = os.environ.get("CASTVANE_TEST_FFMPEG")
+    probe = os.environ.get("CASTVANE_TEST_FFPROBE")
+    if not source or not probe:
+        return
+    files = []
+    for pattern in ("testsrc2=s=96x64:r=10", "color=blue:s=96x64:r=10"):
+        path = worker.directory / f"playout-{len(files)}.ts"
+        result = subprocess.run(
+            [source, "-nostdin", "-v", "error", "-f", "lavfi", "-i", pattern,
+             "-t", "20", "-threads", "1", "-c:v", "mpeg2video", "-bf", "0", "-g", "5", str(path)],
+            capture_output=True, timeout=15,
+        )
+        if result.returncode:
+            raise RuntimeError(result.stderr.decode(errors="replace"))
+        files.append(path)
+    leader.call("POST", "/process", {
+        "id": "playout-fixture", "autostart": True, "placement": {"node": worker.id},
+        "input": [{"id": "feed", "address": f"playout:{files[0]}", "options": ["-re"]}],
+        "output": [{"id": "out", "address": "-", "options": ["-c", "copy", "-f", "null"]}],
+    })
+    base = "/api/v3/cluster/process/playout-fixture/playout/feed"
+
+    def running():
+        code, result = leader.request("GET", f"{base}/status")
+        return code == 200 and result["input"]["state"] == "running" and result["input"]["packet"] > 0
+
+    eventually(running, "worker playout never started")
+    local_state = "/api/v3/process/playout-fixture/state"
+    code, initial = worker.request("GET", local_state)
+    assert code == 200 and initial["pid"] > 0
+    code, response = leader.request("PUT", f"{base}/stream", str(files[1]).encode(), timeout=14)
+    assert (code, response) == (204, b"")
+    assert leader.request("GET", f"{base}/status")[1]["url"] == str(files[1])
+    assert leader.request("GET", f"{base}/reopen", timeout=14) == (200, b"OK")
+    code, jpeg = leader.request("GET", f"{base}/keyframe/preview.jpg", timeout=14)
+    assert code == 200 and jpeg.startswith(b"\xff\xd8")
+    assert worker.request("GET", local_state)[1]["pid"] == initial["pid"]
+    leader.call("PUT", "/process/playout-fixture/command", {"command": "stop"})
+    eventually(
+        lambda: leader.call("GET", "/process/playout-fixture")["assignment"] is None,
+        "worker retained the stopped playout assignment",
+    )
+    leader.call("DELETE", "/process/playout-fixture")
+    print("Worker playout status, hot switching, reopen, and keyframe forwarding passed.", flush=True)
 
 
 def compare_go_cluster(reference, directory, leader):
@@ -591,6 +643,7 @@ def exercise(binary, root, upgrade_from=None, go_reference=None):
             leader_node.call("GET", f"{playout}/reopen", expected=403)
         finally:
             leader_node.token = administrator
+        verify_worker_playout(leader_node, worker)
         assert leader_node.request("POST", "/api/v3/cluster/events/process", auth=False)[0] in (401, 403)
         assert worker.request("POST", "/api/v3/cluster/events/process")[0] == 503
         def reopen_event_stream():

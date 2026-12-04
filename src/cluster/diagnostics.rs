@@ -6,8 +6,9 @@ use std::{
 
 use axum::{
     Extension, Json, Router,
-    extract::{Query as AxumQuery, State, rejection::JsonRejection},
+    extract::{DefaultBodyLimit, Query as AxumQuery, State, rejection::JsonRejection},
     http::Uri,
+    response::Response,
     routing::post,
 };
 use futures_util::{StreamExt, stream};
@@ -17,13 +18,15 @@ use serde_json::Value;
 
 use super::{Cluster, Failure, Raft, work::Gate};
 use crate::{
-    api::{ApiError, process, process_dto as dto},
+    api::{ApiError, media::PlayoutCommand, process, process_dto as dto},
     auth::Identity,
     engine::Engine,
     media::{Media, storage::now_secs},
 };
 
 const MAX_DIAGNOSTIC: usize = 1_048_576;
+pub(super) const PLAYOUT_PATH: &str = "/playout";
+pub(super) const PLAYOUT_TIMEOUT: Duration = Duration::from_secs(12);
 
 #[derive(Clone)]
 pub struct Worker {
@@ -60,10 +63,44 @@ pub enum Query {
 
 type Context = State<(Raft, Worker)>;
 
+#[derive(Deserialize, Serialize)]
+pub(crate) struct PlayoutRequest {
+    pub key: crate::engine::Key,
+    pub epoch: u64,
+    pub input: String,
+    pub command: PlayoutCommand,
+}
+
 pub fn routes(raft: Raft, worker: Worker) -> Router {
     Router::new()
         .route("/diagnostics", post(run))
+        .route(
+            PLAYOUT_PATH,
+            post(playout).layer(DefaultBodyLimit::max(16 * 1024)),
+        )
         .with_state((raft, worker))
+}
+
+async fn playout(
+    State((raft, worker)): Context,
+    Extension(peer): Extension<u64>,
+    request: Result<Json<PlayoutRequest>, JsonRejection>,
+) -> Result<Response, ApiError> {
+    if raft.current_leader().await != Some(peer) {
+        return Err(ApiError::forbidden("the current leader is required"));
+    }
+    let Json(request) = request?;
+    if !worker.gate.owns(&request.key, request.epoch) {
+        return Err(Failure::Conflict.into());
+    }
+    let entry = worker.engine.get(&request.key).await?;
+    if !worker.gate.owns(&request.key, request.epoch) {
+        return Err(Failure::Conflict.into());
+    }
+    request
+        .command
+        .execute(&worker.engine, &entry, &request.input)
+        .await
 }
 
 async fn run(
@@ -192,6 +229,29 @@ async fn node_files(media: &Media) -> Result<Value, ApiError> {
 }
 
 impl Cluster {
+    pub(crate) async fn worker_playout(
+        &self,
+        id: u64,
+        request: PlayoutRequest,
+    ) -> Result<Response, ApiError> {
+        let peer = self.member_peer(id).await?;
+        let response = self
+            .network
+            .client
+            .post(format!(
+                "{}{}{PLAYOUT_PATH}",
+                peer.address,
+                super::network::VERSION
+            ))
+            .header("x-castvane-cluster", self.name.as_str())
+            .timeout(PLAYOUT_TIMEOUT + Duration::from_secs(1))
+            .json(&request)
+            .send()
+            .await
+            .map_err(|_| Failure::Unavailable)?;
+        Ok(super::files::peer_response(response))
+    }
+
     pub async fn storage_files(
         &self,
         storage: String,

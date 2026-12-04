@@ -104,6 +104,10 @@ pub struct Progress {
     pub dup: u64,
     pub packet: u64,
     #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub input_labels: Vec<(String, String)>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub output_labels: Vec<(String, String)>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
     pub input_formats: Vec<StreamFormat>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub output_formats: Vec<StreamFormat>,
@@ -219,7 +223,5 @@ pub struct Runtime {
     pub log_bytes: usize,
     pub command: Vec<String>,
     pub restart_count: u32,
-    pub inputs: Vec<(String, String)>,
-    pub outputs: Vec<(String, String)>,
     pub last_exit: Option<(Option<i32>, String)>,
 }

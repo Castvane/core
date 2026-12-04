@@ -122,6 +122,10 @@ Core keeps its original configuration creation time and updates the revision tim
 
 A null process command reason is equivalent to omission. Report import accepts null or omitted history as an empty replacement. Null optional log collections are treated as empty. Report filters use inclusive creation and exit bounds when both timestamps are provided. Delegated process moves enforce write permission on the source and destination named zones.
 
+Live progress, new execution reports, and process events retain input and output IDs from the active FFmpeg invocation, including when input or output addresses use placeholders. Probe results include the FFprobe profile name as a string, the codec level as an integer, and the audio sample format, when available. The updated Go schema declares a numeric profile.
+
+Media event inventory messages retain `names` and add a `files` array with `name` and `ts` (Unix milliseconds). Storage entries use each object's modification time. Live RTMP and SRT channel entries use the time of the inventory. HTTP connections close after 30 seconds with a pending write and no progress.
+
 ## Metrics
 
 The authenticated `GET /api/v3/metrics` catalog lists available metric families and their label names. `POST /api/v3/metrics` accepts metric names or name globs and optional label filters. Label values use regular expressions, with glob support for patterns such as `*`. An absent or null label map applies no filters. An absent, null, or empty metric list returns an empty current result. The response includes the configured sampling and retention durations and emits `[unix_seconds, value]` pairs with values rounded to three decimal places. REST uses null for an unlabelled series. GraphQL uses an empty object.

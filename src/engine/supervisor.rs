@@ -12,7 +12,8 @@ use tokio::{
 };
 
 use super::{
-    Entry, Error, Event, Execution, Graph, Intent, Job, Options, Repository, Run, Runtime,
+    Entry, Error, Event, Execution, Graph, Intent, Job, Options, Progress, Repository, Run,
+    Runtime,
     command::CommandLine,
     executable::{Group, launch},
     progress::{Heartbeat, collect, collect_logs, lock},
@@ -201,8 +202,6 @@ impl Supervisor {
                 runtime.log_bytes = 0;
                 runtime.progress = Default::default();
                 runtime.usage = Default::default();
-                runtime.inputs.clear();
-                runtime.outputs.clear();
                 runtime.playout = None;
                 run
             };
@@ -277,15 +276,16 @@ impl Supervisor {
             let describe = |io: &super::command::Resolved| {
                 (io.id.clone(), command.redactor.clean(&io.address))
             };
-            runtime.inputs = command.inputs.iter().map(describe).collect();
-            runtime.outputs = command.outputs.iter().map(describe).collect();
-
             runtime.active = Run {
                 created: unix_now(),
                 ..Run::default()
             };
             runtime.log_bytes = 0;
-            runtime.progress = Default::default();
+            runtime.progress = Progress {
+                input_labels: command.inputs.iter().map(describe).collect(),
+                output_labels: command.outputs.iter().map(describe).collect(),
+                ..Progress::default()
+            };
             runtime.usage = Default::default();
             runtime.launched = Some(now);
         }

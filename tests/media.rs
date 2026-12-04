@@ -360,6 +360,46 @@ async fn memory_accounts_for_open_readers_and_copy_move() {
 }
 
 #[tokio::test]
+async fn media_event_inventory_reports_the_files_modification_time() {
+    let dir = TempDir::new().unwrap();
+    let fixture = Fixture::open(&dir, &[]).await;
+    fixture
+        .expect(
+            201,
+            "PUT",
+            "/api/v3/fs/disk/segment.ts",
+            Body::from("media"),
+        )
+        .await;
+    let timestamp = std::time::UNIX_EPOCH + std::time::Duration::from_millis(1_700_000_000_123);
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(dir.path().join("files/segment.ts"))
+        .unwrap()
+        .set_times(std::fs::FileTimes::new().set_modified(timestamp))
+        .unwrap();
+    let response = fixture
+        .request("POST", "/api/v3/events/media/disk", &[], Body::empty())
+        .await;
+    assert_eq!(response.status(), 200);
+    let mut body = response.into_body().into_data_stream();
+    let frame = futures_util::StreamExt::next(&mut body)
+        .await
+        .unwrap()
+        .unwrap();
+    let event: Value = serde_json::from_slice(&frame).unwrap();
+    assert_eq!(event["action"], "list");
+    assert_eq!(event["names"], json!(["/segment.ts"]));
+    assert_eq!(
+        event["files"],
+        json!([{"name":"/segment.ts","ts":1_700_000_000_123_i64}])
+    );
+    assert!(event["ts"].as_i64().unwrap() > 1_700_000_000_123);
+    drop(body);
+    fixture.close().await;
+}
+
+#[tokio::test]
 async fn private_playlists_scope_tokens_and_count_one_viewer() {
     let dir = TempDir::new().unwrap();
     let fixture = Fixture::open(
@@ -426,7 +466,18 @@ async fn private_playlists_scope_tokens_and_count_one_viewer() {
         serde_json::from_slice(&to_bytes(response.into_body(), 4096).await.unwrap()).unwrap();
     let token = data[0]["token"].as_str().unwrap();
     let uri = format!("/level/main.m3u8?token={token}");
-    let (_, body) = fixture.expect(200, "GET", &uri, Body::empty()).await;
+    let (head, empty) = fixture.expect(200, "HEAD", &uri, Body::empty()).await;
+    assert!(empty.is_empty());
+    assert!(!head.contains_key("content-length"));
+    let response = reqwest::Client::new()
+        .head(format!("{}{uri}", fixture.origin))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 200);
+    assert!(!response.headers().contains_key("content-length"));
+    let (playlist, body) = fixture.expect(200, "GET", &uri, Body::empty()).await;
+    assert_eq!(playlist["content-length"], body.len().to_string());
     let body = std::str::from_utf8(&body).unwrap();
     assert!(body.contains("https://elsewhere.test/other.ts\n"));
     assert!(body.contains("URI=\"intro.mp4?existing=1&session="));

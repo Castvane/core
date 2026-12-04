@@ -509,16 +509,20 @@ pub async fn serve(
         None
     };
     if *method == Method::HEAD {
-        if !playlist {
-            add(
-                &mut response_headers,
-                header::CONTENT_LENGTH,
-                &multipart
-                    .as_ref()
-                    .map_or(range.end - range.start, |ranges| ranges.len)
-                    .to_string(),
-            );
+        if playlist {
+            // An empty body has an exact size of zero, which Axum would
+            // publish as the length of the rewritten GET representation.
+            let body = Body::from_stream(futures_util::stream::empty::<Result<Bytes, Error>>());
+            return Ok((status, response_headers, body).into_response());
         }
+        add(
+            &mut response_headers,
+            header::CONTENT_LENGTH,
+            &multipart
+                .as_ref()
+                .map_or(range.end - range.start, |ranges| ranges.len)
+                .to_string(),
+        );
         return Ok((status, response_headers, Body::empty()).into_response());
     }
     let labelled_hls = playlist || parameters.session.is_some();

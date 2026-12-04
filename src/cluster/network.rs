@@ -353,14 +353,16 @@ pub async fn serve(
                                 StatusCode::FORBIDDEN,
                             ));
                         }
-                        let timeout = if request.method() == Method::PUT
-                            && request.uri().path().strip_prefix(VERSION)
-                                == Some(super::files::OPERATION_PATH)
-                        {
-                            super::files::OPERATION_TIMEOUT
-                        } else {
-                            Duration::from_secs(4)
-                        };
+                        let timeout =
+                            match (request.method(), request.uri().path().strip_prefix(VERSION)) {
+                                (&Method::PUT, Some(super::files::OPERATION_PATH)) => {
+                                    super::files::OPERATION_TIMEOUT
+                                }
+                                (&Method::POST, Some(super::diagnostics::PLAYOUT_PATH)) => {
+                                    super::diagnostics::PLAYOUT_TIMEOUT
+                                }
+                                _ => Duration::from_secs(4),
+                            };
                         match tokio::time::timeout(timeout, routes.oneshot(request)).await {
                             Ok(result) => result,
                             Err(_) => Ok(axum::response::IntoResponse::into_response(
@@ -373,7 +375,7 @@ pub async fn serve(
             tokio::select! {
                 _ = stop.cancelled() => {},
                 _ = hyper::server::conn::http1::Builder::new().timer(hyper_util::rt::TokioTimer::new())
-                    .header_read_timeout(Duration::from_secs(5)).serve_connection(TokioIo::new(socket),service) => {},
+                    .header_read_timeout(Duration::from_secs(5)).serve_connection(TokioIo::new(crate::http_server::WriteDeadline::new(socket)),service) => {},
             }
         });
     }

@@ -31,12 +31,14 @@ The methods below are registered under `/api/v3`. Control routes use Phase 1 aut
 | `/alias` | GET, POST, PUT | List, add or replace ordered `{pattern,target}` rules. |
 | `/alias/rule` | GET, PUT, DELETE | Read, update or delete a rule identified by the `pattern` query parameter. |
 | `/process/{id}/playout/{input}/status` | GET | Legacy status envelope for the running input. |
-| `/process/{id}/playout/{input}/reopen` | GET | Administrator operation. 200 after FFmpeg acknowledges the reopen. |
+| `/process/{id}/playout/{input}/reopen` | GET | Requires process write permission. 200 after FFmpeg acknowledges the reopen. |
 | `/process/{id}/playout/{input}/keyframe/{name}` | GET | JPEG by default, PNG for names ending in `.png`. |
 | `/process/{id}/playout/{input}/stream` | PUT | Plain-text source address. 204 after a successful switch, 409 for incompatible stream parameters or a pending command. |
 | `/process/{id}/playout/{input}/errorframe/encode`, `/errorframe/{name}` | GET for encode. PUT or POST for upload. | Image fallback encoding is unavailable and returns 501. |
 
-Live playout status, reopen, source switching, and keyframe downloads use the private control channel in Castvane FFmpeg 9.1. Install the FFmpeg and FFprobe pair from [Castvane/ffmpeg](https://github.com/Castvane/ffmpeg), set `CORE_PLAYOUT_ENABLE=true`, and prefix an input address with `playout:`. For example, use `playout:/srv/media/source.ts` with an absolute path, or `playout:https://media.example.net/live/index.m3u8`. Core discovers the supported demuxer at runtime. Switching requires a compatible stream layout, retains the FFmpeg process, and applies the configured input access policy. Reopen and switch require administrator access and a writable API. Keyframes can be decoded as JPEG or PNG. An unavailable extension returns 501. Image-based fallback encoding and the original AVstream diagnostics remain open.
+Live playout status, reopen, source switching, and keyframe downloads use the private control channel in Castvane FFmpeg 9.1. Install the FFmpeg and FFprobe pair from [Castvane/ffmpeg](https://github.com/Castvane/ffmpeg), set `CORE_PLAYOUT_ENABLE=true`, and prefix an input address with `playout:`. For example, use `playout:/srv/media/source.ts` with an absolute path, or `playout:https://media.example.net/live/index.m3u8`. Core discovers the supported demuxer at runtime. Switching requires a compatible stream layout, retains the FFmpeg process, and applies the configured input access policy. Reopen and switch require process write permission and a writable API. Keyframes can be decoded as JPEG or PNG. An unavailable extension returns 501. Image-based fallback encoding and the original AVstream diagnostics remain open.
+
+Castvane retains the v3 `/stream` endpoint for switching sources. Upstream Go added a separate behavior that loops the current input's video GOP and audio. A future `/loop` route and the `loop_requested` and `loop_end` status fields depend on verified support in the Castvane FFmpeg control protocol. If Castvane retires source switching before stable, record the v3 contract change and update the first-party UI together. [Playout backlog](https://github.com/Castvane/core/issues/14)
 
 Run the real playout integration test with the patched binaries installed:
 

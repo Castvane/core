@@ -214,7 +214,7 @@ pub fn state(config: &Config, desired: bool, runtime: &Runtime) -> Value {
         "exec": runtime.execution.wire(),
         "runtime_seconds": runtime_seconds, "reconnect_seconds": reconnect_seconds,
         "last_logline": runtime.active.log.back().map_or(exit_reason.as_str(), |line| line[1].as_str()),
-        "progress": progress(&runtime.progress, &runtime.inputs, &runtime.outputs),
+        "progress": progress(&runtime.progress),
         "memory_bytes": runtime.usage.memory, "cpu_usage": runtime.usage.cpu,
         "limit_mode": if runtime.usage.enforced { "hard" } else if runtime.usage.soft && runtime.usage.samples > 0 { "soft" } else { "none" },
         "resources": resources(&runtime.usage,&config.limits),
@@ -223,62 +223,104 @@ pub fn state(config: &Config, desired: bool, runtime: &Runtime) -> Value {
     })
 }
 
-fn progress(
-    progress: &Progress,
-    inputs: &[(String, String)],
-    outputs: &[(String, String)],
-) -> Value {
-    fn io(
-        items: &[(String, String)],
-        streams: &[engine::StreamProgress],
-        formats: &[engine::StreamFormat],
-    ) -> Vec<Value> {
-        let mut result = Vec::new();
-        let fallback = engine::StreamFormat::default();
-        for (index, (id, address)) in items.iter().enumerate() {
-            let mut found = streams
+fn progress_io(
+    items: &[(String, String)],
+    streams: &[engine::StreamProgress],
+    formats: &[engine::StreamFormat],
+    map: impl Fn(usize, &str, &str, &engine::StreamProgress, &engine::StreamFormat) -> Value,
+) -> Vec<Value> {
+    let mut result = Vec::new();
+    let fallback = engine::StreamFormat::default();
+    for (index, (id, address)) in items.iter().enumerate() {
+        let mut found = streams
+            .iter()
+            .filter(|stream| stream.index == index)
+            .peekable();
+        let empty = engine::StreamProgress::default();
+        let matching = (found.peek().is_none())
+            .then_some(&empty)
+            .into_iter()
+            .chain(found);
+        for stream in matching {
+            let format = formats
                 .iter()
-                .filter(|stream| stream.index == index)
-                .peekable();
-            let empty = engine::StreamProgress::default();
-            let matching = (found.peek().is_none())
-                .then_some(&empty)
-                .into_iter()
-                .chain(found);
-            for stream in matching {
-                let format = formats
-                    .iter()
-                    .find(|item| (item.index, item.stream) == (index, stream.stream))
-                    .unwrap_or(&fallback);
-                let mut value = json!({
-                    "id":id,"address":address,"index":index,"stream":stream.stream,
-                    "format":format.format,"type":format.kind,"codec":format.codec,"coder":format.coder,
-                    "profile":format.profile,"level":format.level,"frame":stream.frame,"keyframe":stream.keyframe,
-                    "framerate":stream.framerate,"fps":stream.framerate.avg,"packet":stream.packet,
-                    "pps":0,"size_kb":stream.size_bytes / 1024,"bitrate_kbit":format.bitrate_kbps,
-                    "extradata_size_bytes":stream.extradata_size_bytes,"iomap":[],"avstream":null,"tee":[]
-                });
-                if format.kind == "video" {
-                    value["pix_fmt"] = json!(format.pix_fmt);
-                    value["width"] = json!(format.width);
-                    value["height"] = json!(format.height);
-                } else if format.kind == "audio" {
-                    value["sample_fmt"] = json!(format.sample_fmt);
-                    value["sampling_hz"] = json!(format.sampling_hz);
-                    value["layout"] = json!(format.layout);
-                    value["channels"] = json!(format.channels);
-                }
-                result.push(value);
-            }
+                .find(|item| (item.index, item.stream) == (index, stream.stream))
+                .unwrap_or(&fallback);
+            result.push(map(index, id, address, stream, format));
         }
-        result
     }
+    result
+}
+
+fn progress_stream(
+    index: usize,
+    id: &str,
+    address: &str,
+    stream: &engine::StreamProgress,
+    format: &engine::StreamFormat,
+) -> Value {
+    let mut value = json!({
+        "id":id,"address":address,"index":index,"stream":stream.stream,
+        "format":format.format,"type":format.kind,"codec":format.codec,"coder":format.coder,
+        "profile":format.profile,"level":format.level,"frame":stream.frame,"keyframe":stream.keyframe,
+        "framerate":stream.framerate,"fps":stream.framerate.avg,"packet":stream.packet,
+        "pps":0,"size_kb":stream.size_bytes / 1024,"bitrate_kbit":format.bitrate_kbps,
+        "extradata_size_bytes":stream.extradata_size_bytes,"iomap":[],"avstream":null,"tee":[]
+    });
+    if format.kind == "video" {
+        value["pix_fmt"] = json!(format.pix_fmt);
+        value["width"] = json!(format.width);
+        value["height"] = json!(format.height);
+    } else if format.kind == "audio" {
+        value["sample_fmt"] = json!(format.sample_fmt);
+        value["sampling_hz"] = json!(format.sampling_hz);
+        value["layout"] = json!(format.layout);
+        value["channels"] = json!(format.channels);
+    }
+    value
+}
+
+fn progress(progress: &Progress) -> Value {
     json!({
-        "started":progress.started, "inputs":io(inputs,&progress.inputs,&progress.input_formats),"outputs":io(outputs,&progress.outputs,&progress.output_formats),"mapping":{"graphs":[],"mapping":[]},
+        "started":progress.started, "inputs":progress_io(&progress.input_labels,&progress.inputs,&progress.input_formats,progress_stream),"outputs":progress_io(&progress.output_labels,&progress.outputs,&progress.output_formats,progress_stream),"mapping":{"graphs":[],"mapping":[]},
         "frame":progress.frame,"packet":progress.packet,"fps":progress.fps,"q":progress.quality,
         "size_kb":progress.bytes / 1024,"time":progress.seconds,"bitrate_kbit":progress.bitrate,
         "speed":progress.speed,"drop":progress.drop,"dup":progress.dup
     })
+}
+
+pub(super) fn event_progress(progress: &Progress) -> Value {
+    let items = |input| {
+        let (labels, streams, formats) = if input {
+            (
+                &progress.input_labels,
+                &progress.inputs,
+                &progress.input_formats,
+            )
+        } else {
+            (
+                &progress.output_labels,
+                &progress.outputs,
+                &progress.output_formats,
+            )
+        };
+        (!labels.is_empty()).then(|| {
+            progress_io(labels, streams, formats, |_, id, _, stream, format| {
+                let mut item = json!({
+                    "id":id,"iomap":[],"type":format.kind,
+                    "bitrate":format.bitrate_kbps,"fps":stream.framerate.avg
+                });
+                if input {
+                    item["avstream"] =
+                        json!({"enabled":false,"looping":false,"enc":0,"drop":0,"dup":0,"time":0});
+                } else {
+                    item["q"] = json!(progress.quality);
+                }
+                item
+            })
+        })
+    };
+    json!({"input":items(true),"output":items(false),"time":progress.seconds,"speed":progress.speed})
 }
 
 fn resources(usage: &Usage, limits: &Limits) -> Value {
@@ -305,7 +347,7 @@ pub fn report(active: &Run, history: &[Run], limits: &Limits) -> Value {
                 result["exit_code"] = json!(run.code);
                 result["restart_count"] = json!(run.restart_count);
                 if let Some(data) = &run.progress {
-                    result["progress"] = progress(data, &[], &[]);
+                    result["progress"] = progress(data);
                 }
                 if let Some(data) = &run.usage {
                     result["resources"] = resources(data, limits);
@@ -482,7 +524,7 @@ pub fn probe(data: engine::ResultSet) -> Value {
                 (fps.is_finite() && fps > 0.0).then_some(fps)
             })
             .unwrap_or(0.0);
-        streams.push(json!({
+        let mut track = json!({
             "url":source.address,"format":source.format,"index":source.input,"stream":source.index,
             "language":if stream.tags.language.is_empty() { "und" } else { &stream.tags.language },
             "type":stream.codec_type,"codec":stream.codec_name,"coder":"",
@@ -491,7 +533,17 @@ pub fn probe(data: engine::ResultSet) -> Value {
             "pix_fmt":stream.pix_fmt,"width":stream.width,"height":stream.height,
             "sampling_hz":stream.sample_rate.parse::<u64>().unwrap_or(0),"layout":stream.channel_layout,
             "channels":stream.channels,
-        }));
+        });
+        if let Some(profile) = stream.profile.filter(|value| !value.is_empty()) {
+            track["profile"] = json!(profile);
+        }
+        if let Some(level) = stream.level.filter(|level| *level >= 0) {
+            track["level"] = json!(level);
+        }
+        if let Some(sample_fmt) = stream.sample_fmt.filter(|value| !value.is_empty()) {
+            track["sample_fmt"] = json!(sample_fmt);
+        }
+        streams.push(track);
     }
     json!({"streams":streams,"log":data.log})
 }

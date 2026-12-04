@@ -395,7 +395,11 @@ fn process_paths(spec: &mut Value) {
         "exit_state":{"type":"string"},"created_at":{"type":"integer"},"exited_at":{"type":"integer"}
     }}});
     schemas["Probe"] = json!({"type":"object","properties":{
-        "streams":{"type":"array","items":{"type":"object"}},"log":{"type":"array","items":{"type":"string"}}
+        "streams":{"type":"array","items":{"type":"object","properties":{
+            "profile":{"type":"string","description":"Codec profile name reported by FFprobe, when available"},
+            "level":{"type":"integer","description":"Codec level reported by FFprobe, when available"},
+            "sample_fmt":{"type":"string","description":"Audio sample format reported by FFprobe, when available"}
+        }}},"log":{"type":"array","items":{"type":"string"}}
     }});
     schemas["Skills"] = json!({"type":"object","properties":{
         "ffmpeg":{"type":"object","properties":{"version":{"type":"string"},"configuration":{"type":"string"}}},
@@ -576,14 +580,14 @@ fn media_paths(spec: &mut Value) {
                     });
                 } else if path.ends_with("/reopen") {
                     operation["description"] = json!(
-                        "Reopen the active input. Requires a writable API and administrator authorization."
+                        "Reopen the active input. Requires a writable API and process write permission."
                     );
                     operation["responses"]["200"]["content"] =
                         json!({"text/plain":{"schema":{"const":"OK"}}});
                     operation["responses"]["405"] = error();
                 } else if path.ends_with("/stream") {
                     operation["description"] = json!(
-                        "Switch to a compatible source without restarting the process. Requires a writable API and administrator authorization."
+                        "Switch to a compatible source without restarting the process. Requires a writable API and process write permission. Delegated users also require a configured FFmpeg input allowlist."
                     );
                     operation["requestBody"] = json!({"required":true,"content":{"text/plain":{
                         "schema":{"type":"string","maxLength":2048},"example":"https://media.example.net/live/index.m3u8"
@@ -611,6 +615,16 @@ fn media_paths(spec: &mut Value) {
                     json!({"application/json":{"schema":{"$ref":format!("#/components/schemas/{body}")}}})
                 };
                 operation["requestBody"] = json!({"required":true,"content":content});
+            }
+            if path.contains("/playout/") {
+                let mut cluster_operation = operation.clone();
+                cluster_operation["tags"] = json!(["Cluster"]);
+                let description = operation["description"].as_str().unwrap_or_default();
+                cluster_operation["description"] = json!(format!(
+                    "{description} Send to the cluster leader. The assigned worker executes the operation using its current ownership lease."
+                ));
+                cluster_operation["responses"]["409"] = error();
+                spec["paths"][format!("/api/v3/cluster{path}")][*method] = cluster_operation;
             }
             spec["paths"][format!("/api/v3{path}")][*method] = operation;
         }
@@ -794,6 +808,11 @@ fn operations_paths(spec: &mut Value) {
             if path.starts_with("/api/v3/events") {
                 operation["responses"]["200"]["content"] =
                     json!({"application/x-json-stream":{"schema":{"type":"string"}}});
+                if path == "/api/v3/events/media/{kind}" {
+                    operation["responses"]["200"]["content"]["application/x-json-stream"]["example"] = json!(
+                        "{\"action\":\"list\",\"names\":[\"/live.ts\"],\"files\":[{\"name\":\"/live.ts\",\"ts\":1700000000123}],\"ts\":1700000000456}\n"
+                    );
+                }
                 if matches!(path, "/api/v3/events" | "/api/v3/events/log") {
                     operation["responses"]["200"]["content"]["text/event-stream"] =
                         json!({"schema":{"type":"string"}});

@@ -288,6 +288,10 @@ impl Engine {
             .map_err(|_| Error::Unavailable("process mutation capacity reached"))
     }
 
+    pub(crate) fn playout_enabled(&self) -> bool {
+        self.options.borrow().playout_enabled
+    }
+
     pub async fn playout_available(&self) -> bool {
         let options = self.options.borrow().clone();
         if !options.playout_enabled {
@@ -335,8 +339,14 @@ impl Engine {
             .ok_or(Error::Unavailable("playout input is not running"))
     }
 
-    pub fn validate_playout_source(&self, address: &str) -> Result<(), Error> {
-        self.options.borrow().validate_playout_source(address)
+    pub(crate) fn validate_playout_switch(
+        &self,
+        address: &str,
+        delegated: bool,
+    ) -> Result<(), Error> {
+        self.options
+            .borrow()
+            .validate_playout_switch(address, delegated)
     }
 
     pub async fn playout_image(

@@ -816,7 +816,8 @@ async fn legacy_operations_filters_and_process_progress() {
     assert_eq!(progress["pid"], "progress-demo");
     assert_eq!(progress["type"], "progress");
     assert!(progress["progress"]["time"].as_f64().unwrap() > 0.0);
-    assert!(progress["progress"]["input"].is_null());
+    assert_eq!(progress["progress"]["input"][0]["id"], "in");
+    assert_eq!(progress["progress"]["output"][0]["id"], "out");
     let metric = node
         .call(
             "POST",

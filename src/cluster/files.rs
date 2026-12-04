@@ -127,7 +127,7 @@ async fn delete(
 }
 
 impl Cluster {
-    async fn file_peer(&self, id: u64) -> Result<&Peer, Failure> {
+    pub(super) async fn member_peer(&self, id: u64) -> Result<&Peer, Failure> {
         self.quorum().await?;
         let peer = self.peers.get(&id).ok_or(Failure::Missing)?;
         if !self
@@ -148,7 +148,7 @@ impl Cluster {
         id: u64,
         operation: media::Operation,
     ) -> Result<Response, ApiError> {
-        let peer = self.file_peer(id).await?;
+        let peer = self.member_peer(id).await?;
         let upstream = self
             .network
             .client
@@ -174,7 +174,7 @@ impl Cluster {
                 "filesystem operation timed out",
             ));
         }
-        Ok(file_response(upstream))
+        Ok(peer_response(upstream))
     }
 
     pub async fn remote_file(
@@ -184,7 +184,7 @@ impl Cluster {
         path: Option<&str>,
         request: Request,
     ) -> Result<Response, ApiError> {
-        let peer = self.file_peer(id).await?;
+        let peer = self.member_peer(id).await?;
         let mut target = url::Url::parse(&peer.address).map_err(|_| Failure::Invalid)?;
         {
             let mut parts = target.path_segments_mut().map_err(|_| Failure::Invalid)?;
@@ -225,11 +225,11 @@ impl Cluster {
             outbound = outbound.body(bytes);
         }
         let upstream = outbound.send().await.map_err(|_| Failure::Unavailable)?;
-        Ok(file_response(upstream))
+        Ok(peer_response(upstream))
     }
 }
 
-fn file_response(upstream: reqwest::Response) -> Response {
+pub(super) fn peer_response(upstream: reqwest::Response) -> Response {
     let status = upstream.status();
     let mut headers = HeaderMap::new();
     for name in [

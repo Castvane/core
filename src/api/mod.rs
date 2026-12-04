@@ -364,16 +364,7 @@ async fn authorize(
         .strip_prefix("/api/v3/cluster/process/")
         .and_then(|suffix| suffix.split_once('/'))
         .is_some_and(|(_, operation)| operation == "probe");
-    let playout_write = path
-        .strip_prefix("/api/v3/process/")
-        .and_then(|suffix| suffix.split_once('/'))
-        .is_some_and(|(_, operation)| {
-            let segments: Vec<_> = operation.split('/').take(5).collect();
-            matches!(
-                segments.as_slice(),
-                ["playout", _, "reopen"] | ["playout", _, "errorframe", "encode"]
-            )
-        });
+    let playout_write = playout_resource(path, request.method()).is_some_and(|(_, write)| write);
     let read_post = matches!(path, "/api/v3/metrics" | "/api/graph/query")
         || path.starts_with("/api/v3/events")
         || path.starts_with("/api/v3/cluster/events");
@@ -425,7 +416,8 @@ async fn authorize(
     }
     if write && settings.api.read_only {
         return Err(
-            if reload || path == "/api/v3/config" || process_route || cluster_probe {
+            if reload || path == "/api/v3/config" || process_route || cluster_probe || playout_write
+            {
                 ApiError::not_found()
             } else {
                 ApiError::Http(StatusCode::METHOD_NOT_ALLOWED, "Method Not Allowed")
@@ -464,6 +456,31 @@ async fn authorize(
     Ok(next.run(request).await)
 }
 
+fn playout_resource<'a>(path: &'a str, method: &Method) -> Option<(&'a str, bool)> {
+    let path = path.strip_prefix("/api/v3/")?;
+    let path = path.strip_prefix("cluster/").unwrap_or(path);
+    let (id, rest) = path.strip_prefix("process/")?.split_once("/playout/")?;
+    if id.is_empty() || id.contains('/') {
+        return None;
+    }
+    let (input, operation) = rest.split_once('/')?;
+    if input.is_empty() {
+        return None;
+    }
+    match (method, operation) {
+        (&Method::GET | &Method::HEAD, "status") => Some((id, false)),
+        (&Method::GET | &Method::HEAD, "reopen" | "errorframe/encode")
+        | (&Method::PUT, "stream") => Some((id, true)),
+        (&Method::GET | &Method::HEAD, operation) if operation.starts_with("keyframe/") => {
+            Some((id, false))
+        }
+        (&Method::PUT | &Method::POST, operation) if operation.starts_with("errorframe/") => {
+            Some((id, true))
+        }
+        _ => None,
+    }
+}
+
 fn managed_route(
     identity: &Identity,
     path: &str,
@@ -474,11 +491,16 @@ fn managed_route(
     if identity.name().is_none() {
         return false;
     }
+    let domain = media::query_uri(uri, "domain").unwrap_or_default();
+    let action = if write { "write" } else { "read" };
+    if let Some((id, _)) = playout_resource(path, method) {
+        return percent_encoding::percent_decode_str(id)
+            .decode_utf8()
+            .is_ok_and(|id| identity.allows(&domain, "process", &id, action));
+    }
     let Some(path) = path.strip_prefix("/api/v3/") else {
         return path.starts_with("/api/swagger") || path.starts_with("/api/graph");
     };
-    let domain = media::query_uri(uri, "domain").unwrap_or_default();
-    let action = if write { "write" } else { "read" };
     let (group, rest) = path.split_once('/').unwrap_or((path, ""));
     let component = rest.split('/').next().unwrap_or_default();
     let resource = percent_encoding::percent_decode_str(component).decode_utf8();

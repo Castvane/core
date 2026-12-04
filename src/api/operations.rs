@@ -479,8 +479,7 @@ fn process_entry(event: &Event) -> Value {
     let mut value =
         json!({"pid":event.name,"domain":event.domain,"type":event.action,"ts":event.ts});
     if let Some(progress) = &event.progress {
-        value["progress"] =
-            json!({"input":null,"output":null,"time":progress.seconds,"speed":progress.speed});
+        value["progress"] = super::process_dto::event_progress(progress);
     }
     value
 }
@@ -721,25 +720,33 @@ async fn media_events(
     }
     let pattern = glob::Pattern::new(if glob.is_empty() { "**" } else { &glob })
         .map_err(|_| ApiError::bad_request("invalid media pattern"))?;
-    let names: Vec<_> = if let Ok(mount) = app.media.get(&kind) {
+    let files: Vec<_> = if let Ok(mount) = app.media.get(&kind) {
         mount
             .backend
             .list()
             .await?
             .iter()
-            .map(|meta| format!("/{}", meta.key.as_str()))
-            .filter(|name| pattern.matches(name))
+            .filter_map(|meta| {
+                let name = format!("/{}", meta.key.as_str());
+                pattern.matches(&name).then_some(MediaFile {
+                    name,
+                    ts: timestamp(meta.modified),
+                })
+            })
             .take(4096)
             .collect()
     } else if let Some(transport) = &app.media.transport
         && matches!(kind.as_str(), "rtmp" | "srt")
         && transport.enabled(&kind)
     {
+        let ts = timestamp(std::time::SystemTime::now());
         transport
             .metrics()
             .publisher_names
             .into_iter()
-            .filter_map(|(name, path)| (name == kind && pattern.matches(&path)).then_some(path))
+            .filter_map(|(name, path)| {
+                (name == kind && pattern.matches(&path)).then_some(MediaFile { name: path, ts })
+            })
             .take(4096)
             .collect()
     } else {
@@ -749,17 +756,30 @@ async fn media_events(
         Audience::from_request(app, &request),
         StreamKind::Media,
         Some((kind, pattern)),
-        Some(names),
+        Some(files),
         Filters::Media,
         false,
     )
+}
+
+#[derive(serde::Serialize)]
+struct MediaFile {
+    name: String,
+    ts: i64,
+}
+
+fn timestamp(time: std::time::SystemTime) -> i64 {
+    match time.duration_since(std::time::UNIX_EPOCH) {
+        Ok(duration) => duration.as_millis().try_into().unwrap_or(i64::MAX),
+        Err(error) => -(i64::try_from(error.duration().as_millis()).unwrap_or(i64::MAX)),
+    }
 }
 
 fn events(
     audience: Audience,
     kind: StreamKind,
     media: Option<(String, glob::Pattern)>,
-    names: Option<Vec<String>>,
+    files: Option<Vec<MediaFile>>,
     filters: Filters,
     sse: bool,
 ) -> Result<Response, ApiError> {
@@ -777,8 +797,9 @@ fn events(
         let mut interval = tokio::time::interval(Duration::from_secs(5));
         let timeout = tokio::time::sleep(Duration::from_secs(300));
         tokio::pin!(timeout);
-        if let Some(names) = names {
-            yield Ok::<_, Infallible>(Bytes::from(format!("{}\n", json!({"action":"list","names":names,"ts":crate::engine::unix_now()*1000}))));
+        if let Some(files) = files {
+            let names: Vec<_> = files.iter().map(|file| &file.name).collect();
+            yield Ok::<_, Infallible>(Bytes::from(format!("{}\n", json!({"action":"list","names":names,"files":files,"ts":timestamp(std::time::SystemTime::now())}))));
         }
         loop {
             tokio::select! {

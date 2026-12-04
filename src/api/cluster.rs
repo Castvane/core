@@ -11,11 +11,11 @@ use axum::{
     Extension, Json, Router,
     body::Bytes,
     extract::{
-        DefaultBodyLimit, Path, Query, State,
+        DefaultBodyLimit, Path, Query, Request, State,
         rejection::{BytesRejection, JsonRejection, QueryRejection},
     },
     http::{StatusCode, Uri},
-    response::IntoResponse,
+    response::{IntoResponse, Response},
     routing::{get, post, put},
 };
 use serde::Deserialize;
@@ -123,6 +123,32 @@ pub fn routes() -> Router<Arc<App>> {
             .route("/process/{id}/probe", get(process_probe))
             .route("/process/probe", axum::routing::post(probe_configuration))
             .route("/process/{id}/playback", get(playback))
+            .route(
+                "/process/{id}/playout/{input}/status",
+                get(playout).layer(Extension(media::PlayoutOperation::Status)),
+            )
+            .route(
+                "/process/{id}/playout/{input}/keyframe/{*name}",
+                get(playout).layer(Extension(media::PlayoutOperation::Keyframe)),
+            )
+            .route(
+                "/process/{id}/playout/{input}/reopen",
+                get(playout).layer(Extension(media::PlayoutOperation::Reopen)),
+            )
+            .route(
+                "/process/{id}/playout/{input}/stream",
+                put(playout).layer(Extension(media::PlayoutOperation::Switch)),
+            )
+            .route(
+                "/process/{id}/playout/{input}/errorframe/encode",
+                get(playout).layer(Extension(media::PlayoutOperation::ErrorFrame)),
+            )
+            .route(
+                "/process/{id}/playout/{input}/errorframe/{*name}",
+                put(playout)
+                    .post(playout)
+                    .layer(Extension(media::PlayoutOperation::ErrorFrame)),
+            )
             .route("/process/{id}/state", get(process_state))
             .route("/deployments", get(deployments)),
     )
@@ -1331,6 +1357,49 @@ async fn process_diagnostic(cluster: &Cluster, id: String, probe: bool) -> Reply
         }
     };
     Ok(Json(cluster.diagnostics(lease.node, query).await?))
+}
+
+async fn playout(
+    State(app): StateArg,
+    Extension(actor): Actor,
+    Path(vars): Path<BTreeMap<String, String>>,
+    Extension(operation): Extension<media::PlayoutOperation>,
+    scope: Scope,
+    request: Request,
+) -> Result<Response, ApiError> {
+    use media::PlayoutOperation::{Keyframe, Status};
+
+    let cluster = enabled(&app)?;
+    let id = vars.get("id").ok_or(Failure::Missing)?;
+    let action = if matches!(operation, Status | Keyframe) {
+        "read"
+    } else {
+        "write"
+    };
+    if !actor.allows(&scope.domain, "process", id, action) {
+        return Err(ApiError::forbidden("access denied"));
+    }
+    let (_, job) = find_job(cluster, id).await?;
+    let domain = job.config["domain"].as_str().unwrap_or_default();
+    if domain != scope.domain {
+        return Err(Failure::Missing.into());
+    }
+    let assignment = job.assignment.ok_or(Failure::Unavailable)?;
+    let input = vars.get("input").ok_or(Failure::Missing)?;
+    let command = operation
+        .command(&vars, request, !actor.administrator())
+        .await?;
+    cluster
+        .worker_playout(
+            assignment.node,
+            diagnostics::PlayoutRequest {
+                key: (scope.domain, id.clone()),
+                epoch: assignment.epoch,
+                input: input.clone(),
+                command,
+            },
+        )
+        .await
 }
 
 async fn probe_configuration(

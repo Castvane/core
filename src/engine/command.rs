@@ -242,6 +242,19 @@ impl Options {
         evaluate_address(&self.input, address, true)
     }
 
+    pub(crate) fn validate_playout_switch(
+        &self,
+        address: &str,
+        delegated: bool,
+    ) -> Result<(), Error> {
+        if delegated && self.input.allow.is_empty() {
+            return Err(Error::Forbidden(
+                "delegated source switching requires an FFmpeg input allowlist",
+            ));
+        }
+        self.validate_playout_source(address)
+    }
+
     pub fn build(
         &self,
         config: &Config,

@@ -147,6 +147,8 @@ fn publish(state: &mut Runtime, heartbeat: &Mutex<Heartbeat>, mut progress: Prog
         lock(heartbeat).0 = Some(Instant::now());
     }
     progress.started = state.progress.started || advanced;
+    progress.input_labels = std::mem::take(&mut state.progress.input_labels);
+    progress.output_labels = std::mem::take(&mut state.progress.output_labels);
     progress.input_formats = std::mem::take(&mut state.progress.input_formats);
     progress.output_formats = std::mem::take(&mut state.progress.output_formats);
     state.progress = progress;

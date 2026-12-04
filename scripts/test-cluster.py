@@ -159,6 +159,8 @@ class Node:
         }
         if self.id == 1:
             environment["CORE_FFMPEG_BINARY"] = "/nonexistent/castvane-fixture-ffmpeg"
+        if self.id == 4:
+            environment["CORE_PLAYOUT_ENABLE"] = "true"
         with (self.directory / "output.log").open("ab") as log:
             self.process = subprocess.Popen([self.binary], cwd=self.directory, env=environment,
                                             stdout=log, stderr=log)
@@ -526,7 +528,9 @@ def exercise(binary, root, upgrade_from=None, go_reference=None):
         leader_node.call("PUT", "/node/4/fs", {**operation, "target": "mem:/../invalid"}, expected=400)
         leader_node.call("PUT", "/node/4/fs", {**operation, "operation": "move", "target": "missing:/copy"}, expected=404)
         leader_node.call("PUT", "/node/4/fs", {**operation, "target": "mem:/" + "x" * 16384}, expected=413)
-        assert leader_node.call("PUT", "/node/4/fs", operation) is None
+        # Exercise response-body cleanup across repeated remote operations.
+        for _ in range(12):
+            assert leader_node.call("PUT", "/node/4/fs", operation) is None
         assert leader_node.call("GET", "/node/4/fs/mem/copied.txt") == b"fixture"
         assert leader_node.call("GET", "/node/4/fs/disk/fixture.txt") == b"fixture"
         assert leader_node.call("PUT", "/node/4/fs", {
@@ -565,8 +569,41 @@ def exercise(binary, root, upgrade_from=None, go_reference=None):
         stored = leader_node.call("GET", "/db/process/video")
         assert stored["id"] == "video" and stored["state"]["order"] == "start" and stored["created_at"] > 0
         assert leader_node.call("GET", "/db/map/process") == {"video@": "4"}
+        playout = "/process/video/playout/input"
+        assert leader_node.request("GET", f"/api/v3/cluster{playout}/status", auth=False)[0] in (401, 403)
+        worker_has_playout = worker.request("GET", "/api")[1]["capabilities"]["playout"]
+        # An enabled worker with stock FFmpeg returns 501. A patched worker
+        # reaches input lookup and returns 404 for this non-playout fixture.
+        status = 404 if worker_has_playout else 501
+        leader_node.call("GET", f"{playout}/status", expected=status)
+        leader_node.call("GET", f"{playout}/status?domain=unrelated", expected=404)
+        leader_node.call("POST", "/iam/user", {
+            "name": "playout-reader", "auth": {"api": {"userpass": PASSWORD}},
+            "policies": [{"domain": "", "types": ["process"], "resource": "video", "actions": ["read"]}],
+        })
+        login_status, tokens = leader_node.request("POST", "/api/login",
+            {"username": "playout-reader", "password": PASSWORD}, auth=False)
+        assert login_status == 200
+        administrator = leader_node.token
+        try:
+            leader_node.token = tokens["access_token"]
+            leader_node.call("GET", f"{playout}/status", expected=status)
+            leader_node.call("GET", f"{playout}/reopen", expected=403)
+        finally:
+            leader_node.token = administrator
         assert leader_node.request("POST", "/api/v3/cluster/events/process", auth=False)[0] in (401, 403)
         assert worker.request("POST", "/api/v3/cluster/events/process")[0] == 503
+        def reopen_event_stream():
+            conn = HTTPConnection("127.0.0.1", leader_node.api, timeout=9)
+            try:
+                conn.request("POST", "/api/v3/cluster/events/process",
+                             headers={"Authorization": f"Bearer {leader_node.token}"})
+                with conn.getresponse() as response:
+                    return response.status == 200 and json.loads(response.readline()) == {"type": "keepalive"}
+            finally:
+                conn.close()
+        for _ in range(6):
+            eventually(reopen_event_stream, "disconnected event client retained its stream slot", seconds=5)
         events = HTTPConnection("127.0.0.1", leader_node.api, timeout=9)
         try:
             events.request("POST", "/api/v3/cluster/events/process",
@@ -580,6 +617,8 @@ def exercise(binary, root, upgrade_from=None, go_reference=None):
                 event = json.loads(response.readline(16384))
                 if event.get("node_id") == "4":
                     assert event["pid"] == "video" and event["type"] == "progress" and event["core_id"]
+                    assert event["progress"]["input"][0]["id"] == "input"
+                    assert event["progress"]["output"][0]["id"] == "output"
                     break
             else:
                 raise AssertionError("leader did not forward learner process progress")

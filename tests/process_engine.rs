@@ -511,6 +511,17 @@ async fn real_ffmpeg_ffprobe_and_restart_reconciliation() {
         .await;
     assert_eq!(probe["streams"][0]["codec"], "mpeg4");
     assert_eq!(probe["streams"][0]["width"], 64);
+    assert_eq!(probe["streams"][0]["profile"], "Simple Profile");
+    assert!(probe["streams"][0]["level"].is_i64());
+    let audio = server
+        .expect(
+            200,
+            "POST",
+            "/api/v3/process/probe",
+            Some(json!({"input":[{"address":"sine=frequency=440","options":["-f","lavfi"]}]})),
+        )
+        .await;
+    assert_eq!(audio["streams"][0]["sample_fmt"], "s16");
     let cfg = json!({"id":"sample","input":[{"id":"input","address":input,"options":["-stream_loop","-1","-re"]}],
         "output":[{"id":"output","address":output,"options":["-c:v","mpeg4"]}],"options":["-y"],"autostart":true
     });
@@ -1118,6 +1129,11 @@ sleep 30"#,
     });
     let server = Server::open(&dir, &[("CORE_FFMPEG_BINARY", &binary)]).await;
     let mut process = synthetic("jsonstats");
+    let mut resolved_output = None;
+    if binary.as_str() == fixture.to_str().unwrap() {
+        resolved_output = Some(dir.path().join("jsonstats.ts"));
+        process["output"][0]["address"] = json!(dir.path().join("{processid}.ts"));
+    }
     process["autostart"] = true.into();
     server
         .expect(200, "POST", "/api/v3/process", Some(process))
@@ -1138,10 +1154,19 @@ sleep 30"#,
         assert_eq!(progress["outputs"][0]["width"], 64);
     }
     assert_eq!(progress["outputs"][0]["id"], "end");
+    assert_eq!(progress["inputs"][0]["id"], "source");
+    if let Some(resolved_output) = resolved_output {
+        assert_eq!(progress["outputs"][0]["address"], json!(resolved_output));
+    }
     assert!(progress["outputs"][0]["packet"].as_u64().unwrap() > 0);
     server.order("jsonstats", "stop").await;
     let report = server.wait_reports("jsonstats", 1).await;
     assert!(report["history"][0]["progress"]["packet"].as_u64().unwrap() > 0);
+    assert_eq!(
+        report["history"][0]["progress"]["inputs"][0]["id"],
+        "source"
+    );
+    assert_eq!(report["history"][0]["progress"]["outputs"][0]["id"], "end");
     let report = report.to_string();
     assert!(!report.contains("ffmpeg.inputs:"));
     assert!(!report.contains("ffmpeg.progress:"));

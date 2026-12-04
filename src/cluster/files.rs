@@ -151,7 +151,7 @@ impl Cluster {
         let peer = self.member_peer(id).await?;
         let upstream = self
             .network
-            .client
+            .client()
             .put(format!("{}{VERSION}{OPERATION_PATH}", peer.address))
             .header("x-castvane-cluster", self.name.as_str())
             .timeout(OPERATION_TIMEOUT + Duration::from_secs(1))
@@ -199,7 +199,7 @@ impl Cluster {
         target.set_query(request.uri().query());
         let mut outbound = self
             .network
-            .client
+            .client()
             .request(request.method().clone(), target)
             .header("x-castvane-cluster", self.name.as_str())
             .timeout(Duration::from_secs(12));

@@ -203,7 +203,10 @@ impl App {
                 .cluster_file
                 .as_deref()
                 .ok_or("cluster mode requires CORE_CLUSTER_CONFIG")?;
-            Some(crate::cluster::Settings::read(file).await?)
+            Some((
+                file.to_path_buf(),
+                crate::cluster::Settings::read(file).await?,
+            ))
         } else {
             None
         };
@@ -235,7 +238,7 @@ impl App {
         )
         .await?;
         let ops = crate::ops::Operations::new(&effective, initial);
-        let cluster = if let (Some(cluster_settings), Some(gate)) = (settings_file, gate) {
+        let cluster = if let (Some((file, cluster_settings)), Some(gate)) = (settings_file, gate) {
             let media_root = tokio::fs::canonicalize(root_path).await?;
             let worker = crate::cluster::diagnostics::Worker {
                 core_id: settings.id.clone(),
@@ -245,7 +248,7 @@ impl App {
                 ops: ops.clone(),
             };
             let cluster =
-                crate::cluster::Cluster::start(cluster_settings, &store, &media_root, worker)
+                crate::cluster::Cluster::start(cluster_settings, file, &store, &media_root, worker)
                     .await?;
             cluster.run_workers(processes.clone(), ops.clone(), media.clone(), gate);
             Some(cluster)

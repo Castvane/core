@@ -8,7 +8,7 @@ The Go cluster has public v3 management handlers, internal cluster clients and f
 
 OpenRaft 0.10 provides elections, quorum commits, learners, voting changes, compaction, snapshots and restart recovery. SQLx persists votes and logs using SQLite full synchronization. Committed data and membership apply together. Snapshot installation validates the applied index and membership and uses an atomic SQLite transaction. High-volume observations stay outside consensus.
 
-The separate internal listener requires mutual TLS 1.3 with per-node certificates. It binds inbound votes, append messages and snapshot chunks to the configured leaf identity. Outbound clients verify the cluster CA and configured DNS names. Internal paths use the /internal/cluster/v1 prefix and a configured cluster scope. Requests have deadlines, connection limits and bounded bodies. Staging peers and rotating cluster leaf certificates require coordinated configuration changes and restarts.
+The separate internal listener requires mutual TLS 1.3 with per-node certificates. It binds inbound votes, append messages and snapshot chunks to the configured leaf identity. Outbound clients verify the cluster CA and configured DNS names. Internal paths use the /internal/cluster/v1 prefix and a configured cluster scope. Requests have deadlines, connection limits and bounded bodies. The node-local TLS reload route supports overlapping roots and leaf pins, rolling identity activation and retirement without restarting Core. [Rotation procedure](CLUSTER.md#rotate-internal-tls-certificates)
 
 Combined nodes vote and run jobs. Control-only voters schedule without executing jobs. A worker-only node executes jobs as a non-voting learner. Learners replicate the complete authoritative state, including IAM hashes, and must be trusted with that data. Standalone process state is separate from the ephemeral worker engine.
 
@@ -48,7 +48,6 @@ First-party UI acceptance remains open for the Castvane UI. With a disposable cl
 
 ## Open Phase 5 work
 
-- Follower-side leave forwarding and live node identity rotation.
 - Memory and GPU pressure rebalancing, pipeline affinity and failure-domain separation, relocation cancellation, and per-device encoder and decoder session limits.
 - Distributed certificate issuance and renewal leadership. Cluster mode uses externally coordinated public TLS certificates and declines built-in automatic ACME.
 - Legacy playback redirects, cross-node process references and automatic zone routing.

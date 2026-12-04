@@ -4,7 +4,7 @@
 import argparse
 from contextlib import ExitStack
 from datetime import datetime
-from http.client import HTTPConnection
+from http.client import HTTPConnection, HTTPSConnection
 import json
 import os
 import select
@@ -70,11 +70,11 @@ def openssl(*args):
                    stderr=subprocess.DEVNULL, timeout=10)
 
 
-def certificates(root, ids):
+def certificates(root, ids, ca_name="Cluster fixture"):
     ca = root / "ca.pem"
     ca_key = root / "ca.key"
     openssl("req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:P-256",
-            "-noenc", "-subj", "/CN=Cluster fixture", "-days", "1", "-keyout", ca_key, "-out", ca)
+            "-noenc", "-subj", f"/CN={ca_name}", "-days", "1", "-keyout", ca_key, "-out", ca)
     extensions = root / "extension"
     extensions.write_text("subjectAltName=IP:127.0.0.1\nextendedKeyUsage=serverAuth,clientAuth\n")
     for node in ids:
@@ -224,6 +224,97 @@ def media_running(node, owner=None):
     return (status == 200 and value["exec"] == "running"
             and value["progress"]["frame"] > 0
             and (owner is None or value["assignment"]["node"] == owner) and value)
+
+
+def verify_transport_rotation(nodes, elected, links, root):
+    rotated = root / "rotated-transport"
+    rotated.mkdir()
+    originals = {node.id: json.loads(node.options.read_text()) for node in nodes.values()}
+    provisioned = {id for settings in originals.values() for id in settings["peers"]}
+    certificates(rotated, sorted(provisioned), ca_name="Rotated cluster fixture")
+    overlap = rotated / "overlap.pem"
+    overlap.write_bytes((root / "ca.pem").read_bytes() + (rotated / "ca.pem").read_bytes())
+    pids = {node.id: node.process.pid for node in nodes.values()}
+
+    def reload(node, options, expected=200):
+        staged = node.options.with_suffix(".next")
+        staged.write_text(json.dumps(options))
+        staged.replace(node.options)
+        node.call("PUT", "/tls/reload", expected=expected)
+
+    def barrier(key):
+        leader = eventually(elected, f"cluster lost its leader during {key}")
+        leader.call("PUT", f"/db/kv/rotation-{key}", {"value": key})
+        return leader
+
+    target = elected()
+    assert target.request("PUT", "/api/v3/cluster/tls/reload", auth=False)[0] in (401, 403)
+    target.call("PUT", "/leave", {"id": "999"}, expected=404)
+    follower = next(node for node in nodes.values() if node.id != target.id)
+    follower.call("PUT", "/leave", {"id": "4"}, expected=503)
+    assert any(node["id"] == "4" for node in target.call("GET", "/node"))
+
+    bad = {**originals[target.id], "private_key": str(root / f"{follower.id}.key")}
+    reload(target, bad, expected=409)
+    barrier("invalid")
+    pending = {}
+    for node in nodes.values():
+        settings = json.loads(json.dumps(originals[node.id]))
+        settings["ca"] = str(overlap)
+        for id, peer in settings["peers"].items():
+            peer["next_certificate"] = str(rotated / f"{id}.pem")
+        pending[node.id] = settings
+        reload(node, settings)
+        barrier(f"overlap-{node.id}")
+
+    def check_peer(root_for_peer, accepted):
+        target = eventually(elected, "leader unavailable for TLS check")
+        peer = next(node for node in nodes.values() if node.id != target.id)
+        context = ssl.create_default_context(cafile=str(overlap))
+        context.load_cert_chain(root_for_peer / f"{peer.id}.pem", root_for_peer / f"{peer.id}.key")
+        conn = HTTPSConnection("127.0.0.1", links[peer.id, target.id].port, timeout=4, context=context)
+        try:
+            conn.request("POST", "/internal/cluster/v1/read-fence",
+                         headers={"x-castvane-cluster": "fixture"})
+            with conn.getresponse() as response:
+                status = response.status
+                response.read()
+        except OSError:
+            if accepted:
+                raise
+        else:
+            assert status == 200 and accepted
+        finally:
+            conn.close()
+
+    check_peer(root, True)
+    check_peer(rotated, True)
+    for node in nodes.values():
+        settings = pending[node.id]
+        settings.update(certificate=str(rotated / f"{node.id}.pem"), private_key=str(rotated / f"{node.id}.key"))
+        reload(node, settings)
+        barrier(f"identity-{node.id}")
+    node = follower
+    settings = pending[node.id]
+    reload(node, {**settings, "certificate": originals[node.id]["certificate"],
+                  "private_key": originals[node.id]["private_key"]})
+    barrier("rollback")
+    reload(node, settings)
+    for node in nodes.values():
+        settings = pending[node.id]
+        for peer in settings["peers"].values():
+            peer["certificate"] = peer.pop("next_certificate")
+        reload(node, settings)
+        barrier(f"prune-{node.id}")
+    check_peer(root, False)
+    check_peer(rotated, True)
+    for node in nodes.values():
+        settings = pending[node.id]
+        settings["ca"] = str(rotated / "ca.pem")
+        reload(node, settings)
+        barrier(f"ca-{node.id}")
+    assert pids == {node.id: node.process.pid for node in nodes.values()}
+    print("Live mTLS identity and CA rotation, rollback, and old-pin retirement passed.", flush=True)
 
 
 def verify_worker_playout(leader, worker):
@@ -551,6 +642,8 @@ def exercise(binary, root, upgrade_from=None, go_reference=None):
         leader_node.call("PUT", "/iam/user/fixture-user", {"active": False})
         eventually(lambda: worker.request("GET", "/api/v3/config")[0] in (401, 403), "revocation did not reach learner")
         worker.token = root_token
+        verify_transport_rotation(cohort, leader, links, worker.directory.parent)
+        leader_node = eventually(leader, "leader unavailable after certificate rotation")
         (worker.directory / "media" / "fixture.txt").write_text("fixture")
         eventually(lambda: worker.request("GET", "/test-alias", auth=False) == (200, b"fixture"),
                    "alias did not reach worker")
@@ -750,6 +843,7 @@ def exercise(binary, root, upgrade_from=None, go_reference=None):
         remaining_voter = next(node for node in (1, 3) if node != replacement_leader.id)
         cohort[remaining_voter].stop(crash=True)
         replacement_leader.call("PUT", "/db/kv/blocked", {"value": True}, expected=503)
+        assert replacement_leader.call("PUT", "/tls/reload") == "OK"
         replay = cohort[remaining_voter]
         state_dir = replay.directory
         database = state_dir / "core.sqlite"

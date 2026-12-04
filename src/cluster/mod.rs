@@ -71,6 +71,7 @@ pub struct PeerConfig {
     address: String,
     playback_origin: Option<String>,
     certificate: PathBuf,
+    next_certificate: Option<PathBuf>,
     enrollment_expires_at: Option<String>,
     #[serde(default)]
     node: Node,
@@ -79,7 +80,6 @@ pub struct PeerConfig {
 pub struct Peer {
     pub address: String,
     pub playback_origin: Option<String>,
-    pub certificate: CertificateDer<'static>,
     enrollment_expires_at: Option<OffsetDateTime>,
     pub node: Node,
 }
@@ -95,6 +95,10 @@ pub struct Cluster {
     telemetry: work::SharedTelemetry,
     file_listings: Semaphore,
     topology: Mutex<()>,
+    tls_reload: Mutex<()>,
+    settings_file: PathBuf,
+    media_root: PathBuf,
+    bind: std::net::SocketAddr,
     lease_ms: u64,
     rebalance: Option<Rebalance>,
 }
@@ -137,21 +141,12 @@ impl Settings {
         }
         Ok(settings)
     }
-}
-
-impl Cluster {
-    pub async fn start(
-        settings: Settings,
-        store: &Store,
-        media_root: &Path,
-        worker: diagnostics::Worker,
-    ) -> Result<Arc<Self>, StartupError> {
-        let database = SqliteStore(store.0.clone());
-        let key_path = tokio::fs::canonicalize(&settings.private_key).await?;
+    async fn transport(&self, media_root: &Path) -> Result<network::Transport, StartupError> {
+        let key_path = tokio::fs::canonicalize(&self.private_key).await?;
         #[cfg(unix)]
         let metadata = tokio::fs::metadata(&key_path).await?;
         #[cfg(windows)]
-        let metadata = tokio::fs::symlink_metadata(&settings.private_key).await?;
+        let metadata = tokio::fs::symlink_metadata(&self.private_key).await?;
         if !metadata.is_file()
             || !crate::platform::private_metadata(&metadata)
             || key_path.starts_with(media_root)
@@ -160,17 +155,49 @@ impl Cluster {
                 "cluster private key must be a private regular file outside public media".into(),
             );
         }
-        let cert = bounded_file(&settings.certificate).await?;
+        let cert = bounded_file(&self.certificate).await?;
         let key = Zeroizing::new(bounded_file(&key_path).await?);
-        let ca = bounded_file(&settings.ca).await?;
+        let ca = bounded_file(&self.ca).await?;
         let local = CertificateDer::from_pem_slice(&cert)?;
         let mut identity = Zeroizing::new(cert.clone());
         identity.push(b'\n');
         identity.extend_from_slice(&key);
-        let (tls, client) = network::tls(&ca, &cert, &key, &identity)?;
+        let mut pins = BTreeMap::new();
+        let mut local_pinned = false;
+        for (id, peer) in &self.peers {
+            for path in std::iter::once(&peer.certificate).chain(peer.next_certificate.as_ref()) {
+                let pinned = CertificateDer::from_pem_slice(&bounded_file(path).await?)?;
+                if pins.insert(pinned.as_ref().to_vec(), *id).is_some() {
+                    return Err("cluster peer certificate pins must be unique".into());
+                }
+                local_pinned |= *id == self.id && pinned == local;
+            }
+        }
+        if !local_pinned {
+            return Err("cluster local certificate must match a local peer pin".into());
+        }
+        let address = url::Url::parse(&self.peers[&self.id].address)?;
+        let hostname = address
+            .host_str()
+            .ok_or("cluster local origin needs a host")?;
+        let server_name =
+            rustls::pki_types::ServerName::try_from(hostname.trim_matches(['[', ']']))?;
+        network::tls(&ca, &cert, &key, &identity, pins, &server_name)
+    }
+}
+
+impl Cluster {
+    pub async fn start(
+        settings: Settings,
+        settings_file: PathBuf,
+        store: &Store,
+        media_root: &Path,
+        worker: diagnostics::Worker,
+    ) -> Result<Arc<Self>, StartupError> {
+        let database = SqliteStore(store.0.clone());
+        let transport = settings.transport(media_root).await?;
         let mut peers = BTreeMap::new();
         let mut origins = BTreeSet::new();
-        let mut certificates = BTreeSet::new();
         for (id, peer) in settings.peers {
             let address = url::Url::parse(&peer.address)?;
             if address.scheme() != "https"
@@ -185,16 +212,6 @@ impl Cluster {
             {
                 return Err(
                     "cluster peer origins must be unique HTTPS addresses with explicit ports"
-                        .into(),
-                );
-            }
-            let certificate =
-                CertificateDer::from_pem_slice(&bounded_file(&peer.certificate).await?)?;
-            if !certificates.insert(certificate.as_ref().to_vec())
-                || id == settings.id && certificate != local
-            {
-                return Err(
-                    "cluster node certificates must be unique and the local identity must match"
                         .into(),
                 );
             }
@@ -226,7 +243,6 @@ impl Cluster {
                     address: address.to_string().trim_end_matches('/').into(),
                     playback_origin: playback_origin
                         .map(|origin| origin.origin().ascii_serialization()),
-                    certificate,
                     enrollment_expires_at,
                     node: peer.node,
                 },
@@ -248,11 +264,11 @@ impl Cluster {
         tx.commit().await?;
         let listener = TcpListener::bind(settings.bind).await?;
         let peers = Arc::new(peers);
-        let network = Network {
-            client,
-            peers: peers.clone(),
-            cluster: Arc::from(settings.cluster.as_str()),
-        };
+        let network = Network::new(
+            transport,
+            peers.clone(),
+            Arc::from(settings.cluster.as_str()),
+        );
         let config = openraft::Config {
             cluster_name: settings.cluster.clone(),
             election_timeout_min: 800,
@@ -291,7 +307,6 @@ impl Cluster {
         let telemetry = Arc::new(tokio::sync::RwLock::new(None));
         tokio::spawn(network::serve(
             listener,
-            tls,
             network.clone(),
             raft.clone(),
             stop.clone(),
@@ -309,9 +324,40 @@ impl Cluster {
             telemetry,
             file_listings: Semaphore::new(4),
             topology: Mutex::new(()),
+            tls_reload: Mutex::new(()),
+            settings_file,
+            media_root: media_root.to_owned(),
+            bind: settings.bind,
             lease_ms: settings.lease_ms,
             rebalance: settings.rebalance,
         }))
+    }
+
+    pub(crate) async fn reload_transport(&self) -> Result<(), StartupError> {
+        let _guard = self.tls_reload.lock().await;
+        let settings = Settings::read(&self.settings_file).await?;
+        if settings.id != self.id
+            || settings.cluster != self.name
+            || settings.bind != self.bind
+            || settings.peers.len() != self.peers.len()
+        {
+            return Err(
+                "cluster transport reload requires the same node, listener and provisioned peers"
+                    .into(),
+            );
+        }
+        for (id, peer) in &settings.peers {
+            let address = url::Url::parse(&peer.address)?;
+            let Some(current) = self.peers.get(id) else {
+                return Err("cluster transport reload requires the same peer origins".into());
+            };
+            if address.as_str().trim_end_matches('/') != current.address {
+                return Err("cluster transport reload requires the same peer origins".into());
+            }
+        }
+        let transport = settings.transport(&self.media_root).await?;
+        self.network.replace_transport(transport);
+        Ok(())
     }
 
     pub fn readiness(&self) -> (bool, bool) {
@@ -365,7 +411,7 @@ impl Cluster {
                 (
                     id,
                     self.network
-                        .client
+                        .client()
                         .get(format!(
                             "{}/internal/cluster/v1/events/{kind}",
                             peer.address
@@ -400,7 +446,7 @@ impl Cluster {
         let peer = self.peers.get(&leader).ok_or(Failure::Unavailable)?;
         let mut response = self
             .network
-            .client
+            .client()
             .post(format!("{}/internal/cluster/v1/read-fence", peer.address))
             .header("x-castvane-cluster", self.name.as_str())
             .timeout(Duration::from_secs(3))

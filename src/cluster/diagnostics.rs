@@ -237,7 +237,7 @@ impl Cluster {
         let peer = self.member_peer(id).await?;
         let response = self
             .network
-            .client
+            .client()
             .post(format!(
                 "{}{}{PLAYOUT_PATH}",
                 peer.address,
@@ -331,7 +331,7 @@ impl Cluster {
         let peer = self.peers.get(&id).ok_or(Failure::Missing)?;
         let mut response = self
             .network
-            .client
+            .client()
             .post(format!("{}/internal/cluster/v1/diagnostics", peer.address))
             .header("x-castvane-cluster", self.name.as_str())
             .timeout(Duration::from_secs(4))

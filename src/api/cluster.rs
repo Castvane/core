@@ -103,6 +103,7 @@ pub fn routes() -> Router<Arc<App>> {
             .route("/membership", put(voters))
             .route("/transfer/{id}", put(transfer_leadership))
             .route("/leave", put(leave).layer(DefaultBodyLimit::max(1024)))
+            .route("/tls/reload", put(reload_tls))
             .route("/db/kv", get(kv_list))
             .route("/db/kv/{key}", get(kv_get).put(kv_put).delete(kv_delete))
             .route("/db/locks", get(locks))
@@ -344,6 +345,18 @@ async fn leave(
             .unwrap_or(cluster.id)
     };
     cluster.remove_member(target).await?;
+    Ok(Json(json!("OK")))
+}
+
+async fn reload_tls(State(app): StateArg, Extension(actor): Actor) -> Reply {
+    let cluster = authorized(&app, &actor)?;
+    cluster.reload_transport().await.map_err(|_| {
+        ApiError::Http(
+            StatusCode::CONFLICT,
+            "cluster TLS configuration was rejected",
+        )
+    })?;
+    app.ops.emit("cluster", "tls_reload", "", "");
     Ok(Json(json!("OK")))
 }
 

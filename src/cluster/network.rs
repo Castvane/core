@@ -27,13 +27,17 @@ use openraft_legacy::network_v1::{
 };
 use rustls::{
     ServerConfig,
-    pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject},
+    client::{WebPkiServerVerifier, danger::ServerCertVerifier},
+    pki_types::{CertificateDer, PrivateKeyDer, ServerName, UnixTime, pem::PemObject},
 };
 use serde::{
     Serialize,
     de::{DeserializeOwned, IgnoredAny},
 };
-use tokio::{net::TcpListener, sync::Semaphore};
+use tokio::{
+    net::TcpListener,
+    sync::{Semaphore, watch},
+};
 use tokio_rustls::TlsAcceptor;
 use tokio_util::sync::CancellationToken;
 use tower::ServiceExt;
@@ -46,9 +50,37 @@ pub(super) const VERSION: &str = "/internal/cluster/v1";
 
 #[derive(Clone)]
 pub struct Network {
-    pub client: reqwest::Client,
+    transport: watch::Sender<Arc<Transport>>,
     pub peers: Arc<BTreeMap<u64, Peer>>,
     pub cluster: Arc<str>,
+}
+
+pub(super) struct Transport {
+    server: Arc<ServerConfig>,
+    client: reqwest::Client,
+    pins: BTreeMap<Vec<u8>, u64>,
+}
+
+impl Network {
+    pub(super) fn new(
+        transport: Transport,
+        peers: Arc<BTreeMap<u64, Peer>>,
+        cluster: Arc<str>,
+    ) -> Self {
+        Self {
+            transport: watch::Sender::new(Arc::new(transport)),
+            peers,
+            cluster,
+        }
+    }
+
+    pub(super) fn replace_transport(&self, transport: Transport) {
+        self.transport.send_replace(Arc::new(transport));
+    }
+
+    pub(super) fn client(&self) -> reqwest::Client {
+        self.transport.borrow().client.clone()
+    }
 }
 
 pub struct Connection {
@@ -56,12 +88,14 @@ pub struct Connection {
     target: u64,
 }
 
-pub fn tls(
+pub(super) fn tls(
     ca_pem: &[u8],
     cert: &[u8],
     key: &[u8],
     identity: &[u8],
-) -> Result<(Arc<ServerConfig>, reqwest::Client), StartupError> {
+    pins: BTreeMap<Vec<u8>, u64>,
+    name: &ServerName<'_>,
+) -> Result<Transport, StartupError> {
     let mut roots = rustls::RootCertStore::empty();
     let mut client_roots = Vec::new();
     for certificate in CertificateDer::pem_slice_iter(ca_pem) {
@@ -73,18 +107,24 @@ pub fn tls(
         return Err("cluster CA contains no valid certificates".into());
     }
     let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+    let roots = Arc::new(roots);
     let auth = rustls::server::WebPkiClientVerifier::builder_with_provider(
-        Arc::new(roots),
+        roots.clone(),
         provider.clone(),
     )
     .build()?;
+    let chain = CertificateDer::pem_slice_iter(cert).collect::<Result<Vec<_>, _>>()?;
+    let (leaf, intermediates) = chain
+        .split_first()
+        .ok_or("missing cluster node certificate")?;
+    let now = UnixTime::now();
+    auth.verify_client_cert(leaf, intermediates, now)?;
+    let verify = WebPkiServerVerifier::builder_with_provider(roots, provider.clone()).build()?;
+    verify.verify_server_cert(leaf, intermediates, name, &[], now)?;
     let server = ServerConfig::builder_with_provider(provider)
         .with_protocol_versions(&[&rustls::version::TLS13])?
         .with_client_cert_verifier(auth)
-        .with_single_cert(
-            CertificateDer::pem_slice_iter(cert).collect::<Result<Vec<_>, _>>()?,
-            PrivateKeyDer::from_pem_slice(key)?,
-        )?;
+        .with_single_cert(chain, PrivateKeyDer::from_pem_slice(key)?)?;
     let client = reqwest::Client::builder()
         .use_rustls_tls()
         .tls_certs_only(client_roots)
@@ -95,7 +135,11 @@ pub fn tls(
         .connect_timeout(Duration::from_millis(500))
         .timeout(Duration::from_secs(3))
         .build()?;
-    Ok((Arc::new(server), client))
+    Ok(Transport {
+        server: Arc::new(server),
+        client,
+        pins,
+    })
 }
 
 impl RaftNetworkFactory<Types> for Network {
@@ -126,7 +170,7 @@ impl Connection {
             .ok_or_else(|| unavailable("peer is not provisioned"))?;
         let response = self
             .network
-            .client
+            .client()
             .post(format!("{}{VERSION}/{path}", peer.address))
             .header("x-castvane-cluster", self.network.cluster.as_ref())
             .json(&body)
@@ -202,14 +246,15 @@ fn sender(peer: u64, vote: VoteOf<Types>) -> Result<(), StatusCode> {
 
 pub async fn serve(
     listener: TcpListener,
-    config: Arc<ServerConfig>,
     network: Network,
     raft: Raft,
     stop: CancellationToken,
     telemetry: super::work::SharedTelemetry,
     worker: super::diagnostics::Worker,
 ) {
-    let Network { peers, cluster, .. } = network;
+    let Network {
+        transport, cluster, ..
+    } = network;
     let files = Router::new().nest(
         VERSION,
         super::files::routes(raft.clone(), worker.media.clone()),
@@ -302,7 +347,6 @@ pub async fn serve(
         .merge(diagnostics)
         .merge(events);
     let slots = Arc::new(Semaphore::new(64));
-    let acceptor = TlsAcceptor::from(config);
     loop {
         let accepted = tokio::select! {
             _ = stop.cancelled() => break,
@@ -314,17 +358,22 @@ pub async fn serve(
         let Ok(permit) = slots.clone().try_acquire_owned() else {
             continue;
         };
-        let acceptor = acceptor.clone();
-        let peers = peers.clone();
+        let mut generation = transport.subscribe();
+        let current = Arc::clone(&generation.borrow_and_update());
+        let acceptor = TlsAcceptor::from(current.server.clone());
         let routes = routes.clone();
         let stop = stop.clone();
         let cluster = cluster.clone();
         tokio::spawn(async move {
             let _permit = permit;
-            let Ok(Ok(socket)) =
-                tokio::time::timeout(Duration::from_secs(3), acceptor.accept(tcp)).await
-            else {
-                return;
+            let socket = tokio::select! {
+                biased;
+                _ = stop.cancelled() => return,
+                _ = generation.changed() => return,
+                result = tokio::time::timeout(Duration::from_secs(3), acceptor.accept(tcp)) => {
+                    let Ok(Ok(socket)) = result else { return };
+                    socket
+                }
             };
             let Some(cert) = socket
                 .get_ref()
@@ -334,7 +383,7 @@ pub async fn serve(
             else {
                 return;
             };
-            let Some((&id, _)) = peers.iter().find(|(_, peer)| peer.certificate == *cert) else {
+            let Some(&id) = current.pins.get(cert.as_ref()) else {
                 return;
             };
             let routes = routes.layer(Extension(id));
@@ -373,7 +422,9 @@ pub async fn serve(
                 },
             );
             tokio::select! {
+                biased;
                 _ = stop.cancelled() => {},
+                _ = generation.changed() => {},
                 _ = hyper::server::conn::http1::Builder::new().timer(hyper_util::rt::TokioTimer::new())
                     .header_read_timeout(Duration::from_secs(5)).serve_connection(TokioIo::new(crate::http_server::WriteDeadline::new(socket)),service) => {},
             }

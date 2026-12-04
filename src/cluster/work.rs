@@ -578,7 +578,7 @@ impl Network {
     pub async fn telemetry(&self, id: u64) -> Option<Telemetry> {
         let peer = self.peers.get(&id)?;
         let mut response = self
-            .client
+            .client()
             .post(format!("{}/internal/cluster/v1/telemetry", peer.address))
             .header("x-castvane-cluster", self.cluster.as_ref())
             .timeout(Duration::from_millis(700))

@@ -949,6 +949,7 @@ fn cluster_paths(spec: &mut Value) {
         ("/membership", &["put"][..]),
         ("/transfer/{id}", &["put"][..]),
         ("/leave", &["put"][..]),
+        ("/tls/reload", &["put"][..]),
         ("/deployments", &["get"][..]),
         ("/reallocation", &["put"][..]),
         ("/process", &["get", "post"][..]),
@@ -1008,6 +1009,12 @@ fn cluster_paths(spec: &mut Value) {
         operation["requestBody"] = local["requestBody"].clone();
         operation["responses"]["200"] = local["responses"]["200"].clone();
     }
+    let rotation = &mut spec["paths"]["/api/v3/cluster/tls/reload"]["put"];
+    rotation["description"] = json!(
+        "Reload mutual TLS credentials, trust roots, and peer certificate pins from the receiving node's local cluster file. Requires that node's administrator and a writable API. Available without quorum. Existing RPC connections reconnect after activation."
+    );
+    rotation["responses"]["200"] = ok();
+    rotation["responses"]["405"] = error();
     cluster_iam_paths(spec);
     cluster_store_paths(spec);
     spec["components"]["schemas"]["ClusterAssignmentMap"] = json!({

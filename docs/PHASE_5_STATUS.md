@@ -16,6 +16,8 @@ Combined nodes vote and run jobs. Control-only voters schedule without executing
 
 Process definitions, desired state, assignments, epochs, reservations, managed identities and policies, zones, aliases, KV values and expiring locks are committed through Raft. Resource observations expire independently of the log. Mandatory node, label, zone, CPU, memory, storage and protocol constraints precede preference ranking. Hardware encoder compatibility combines operator configuration, device visibility and the installed FFmpeg inventory. GPU memory reservations match reported device identifiers. Concurrent placement requests are checked against existing reservations in the applied state machine. Lease renewals update assignment state without changing the process definition revision.
 
+Pipeline affinity and failure-domain groups are scoped to a process domain. The scheduler, assignment state machine and workers enforce the rules, including reservations for pending relocation destinations. The leader checks that every current member supports the rules before accepting grouped placement configuration. [Placement groups](CLUSTER.md#placement-groups)
+
 The worker starts a configured process only while it holds a matching committed assignment and a valid lease. The process supervisor rechecks the deadline while the process is running. The leader waits through the prior lease and a safety interval before assigning a different owner. Remote progress is accepted only for a matching epoch. Unreachable nodes lose lease renewals. Optional CPU, memory and GPU pressure rebalancing retires leases and records a single destination and cooldown in Raft. Draining blocks new placements and old leases expire. Relocation restarts a process at its destination. These guarantees assume synchronized clocks and a responsive supervisor. External publishers and destinations may require their own fencing.
 
 Cluster-managed account and policy checks use quorum-backed fencing even on followers. Tokens remain node-local. Both standard and cluster IAM routes use replicated accounts. Delegated mutations check the acting identity’s committed revision, and administrators can revoke sessions across members. Aliases project as an ordered cluster overlay and zones project into worker process databases. Remote filesystem operations connect to the assigned node over mutually authenticated TLS. Node-local media remains on its original node.
@@ -50,7 +52,7 @@ First-party UI acceptance remains open for the Castvane UI. With a disposable cl
 
 ## Open Phase 5 work
 
-- Pipeline affinity and failure-domain separation, relocation cancellation, and per-device encoder and decoder session limits.
+- Relocation cancellation and per-device encoder and decoder session limits.
 - Distributed certificate issuance and renewal leadership. Cluster mode uses externally coordinated public TLS certificates and declines built-in automatic ACME.
 - Legacy playback redirects, cross-node process references and automatic zone routing.
 - Legacy binary snapshot download and remaining response-shape differences. Use the supported member backup commands for private restoration data. The Go /v1/* wire protocol and mixed Go/Rust Raft membership are outside scope.

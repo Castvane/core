@@ -1015,6 +1015,33 @@ fn cluster_paths(spec: &mut Value) {
     );
     rotation["responses"]["200"] = ok();
     rotation["responses"]["405"] = error();
+    spec["components"]["schemas"]["ClusterPlacement"] = json!({
+        "type":"object",
+        "properties":{
+            "affinity":{"type":["string","null"],"minLength":1,"maxLength":128,"description":"Jobs in this group use the same node within a process domain"},
+            "failure_domain_group":{"type":["string","null"],"minLength":1,"maxLength":128,"description":"Jobs in this group use distinct failure_domain node labels within a process domain"}
+        }
+    });
+    spec["paths"]["/api/v3/cluster/node/{id}/state"]["put"]["requestBody"] = json!({
+    "required":true,"content":{"application/json":{"schema":{"oneOf":[
+        {"type":"object","required":["state"],"properties":{"state":{"enum":["online","maintenance","leave"]}}},
+        {"type":"object","required":["draining","disabled"],"properties":{"draining":{"type":"boolean"},"disabled":{"type":"boolean"}}},
+        {"type":"object","required":["failure_domain"],"properties":{"failure_domain":{
+            "type":["string","null"],"description":"Set or clear the failure-domain label on a drained node with no assignments"
+        }}}
+    ]}}}});
+    for (path, method) in [
+        ("/api/v3/cluster/process", "post"),
+        ("/api/v3/cluster/process/{id}", "put"),
+    ] {
+        let operation = &mut spec["paths"][path][method];
+        operation["requestBody"] = json!({"required":true,"content":{"application/json":{"schema":{
+            "type":"object","properties":{"placement":{"$ref":"#/components/schemas/ClusterPlacement"}}
+        }}}});
+        operation["description"] = json!(
+            "Create or update a process on the cluster leader. Placement groups require support from every current member. A process with a lease must stop and release it before changing groups."
+        );
+    }
     cluster_iam_paths(spec);
     cluster_store_paths(spec);
     spec["components"]["schemas"]["ClusterAssignmentMap"] = json!({

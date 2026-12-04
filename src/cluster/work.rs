@@ -19,7 +19,10 @@ use crate::{
 
 use super::{
     Cluster,
-    model::{Action, Capacity, Collection, Data, Job, Node, Observation, Requirements, eligible},
+    model::{
+        Action, Capacity, Collection, Data, Job, Node, OWNERSHIP_GRACE_MS, Observation,
+        Requirements,
+    },
     network::Network,
 };
 
@@ -111,11 +114,12 @@ impl Cluster {
                         }
                         let mut targets = BTreeMap::new();
                         let mut deadlines = BTreeMap::new();
-                        if now.abs_diff(high_water) <= 500 && let Some(descriptor) = read_node(&state,node.id) {
+                        if now.abs_diff(high_water) <= 500 {
                             for (id, job) in jobs(&state) {
-                                if !job.desired || !eligible(node.id,&descriptor,&job.requirements) { continue; }
+                                if !job.desired { continue; }
                                 if let Some(assignment) = &job.assignment
                                     && assignment.node == node.id
+                                    && state.placement_allows(&id, &job, node.id, high_water)
                                     && let Some(remaining) = assignment.expires_ms.checked_sub(high_water.saturating_add(1500))
                                     && (200..=30_000).contains(&remaining)
                                 {
@@ -203,13 +207,12 @@ impl Cluster {
             };
             let observation = |id| {
                 observations.get(&id).filter(|obs| {
-                    read_node(&state, id).is_some_and(|node| eligible(id, &node, &job.requirements))
-                        && supplies(obs, &job.requirements)
+                    state.placement_allows(&key, &job, id, now) && supplies(obs, &job.requirements)
                 })
             };
             let existing = job.assignment.as_ref();
             let target = if let Some(lease) = existing
-                && lease.expires_ms.saturating_add(3000) > now
+                && lease.expires_ms.saturating_add(OWNERSHIP_GRACE_MS) > now
             {
                 if !job.desired
                     || lease.relocate_to.is_some()
@@ -243,8 +246,9 @@ impl Cluster {
             };
             let (node, capacity) = match target {
                 Some((node, observation)) => (node, observation.capacity.clone()),
-                None if existing
-                    .is_some_and(|lease| lease.expires_ms.saturating_add(3000) <= now) =>
+                None if existing.is_some_and(|lease| {
+                    lease.expires_ms.saturating_add(OWNERSHIP_GRACE_MS) <= now
+                }) =>
                 {
                     (0, Capacity::default())
                 }
@@ -304,8 +308,7 @@ impl Cluster {
                 let id = **id;
                 if id == current.node
                     || !under_pressure_limits(observed, thresholds)
-                    || !read_node(&state, id)
-                        .is_some_and(|node| eligible(id, &node, &job.requirements))
+                    || !state.placement_allows(&key, &job, id, now)
                     || !supplies(observed, &job.requirements)
                 {
                     return false;
@@ -335,17 +338,14 @@ impl Cluster {
         key: &str,
         job: &Job,
     ) -> Vec<u64> {
+        let now = now_ms();
         let members = self
             .raft
             .metrics()
             .borrow_watched()
             .membership_config
             .nodes()
-            .filter_map(|(id, _)| {
-                read_node(state, *id)
-                    .filter(|node| eligible(*id, node, &job.requirements))
-                    .map(|_| *id)
-            })
+            .filter_map(|(id, _)| state.placement_allows(key, job, *id, now).then_some(*id))
             .collect::<Vec<_>>();
         let mut eligible: Vec<_> = stream::iter(members)
             .map(|id| async move {

@@ -167,6 +167,10 @@ impl From<Failure> for ApiError {
             Failure::EnrollmentExpired => {
                 Self::Http(StatusCode::CONFLICT, "cluster enrollment window expired")
             }
+            Failure::PlacementUpgrade => Self::Http(
+                StatusCode::CONFLICT,
+                "all cluster members must be reachable and support placement groups",
+            ),
             Failure::Full => {
                 Self::Http(StatusCode::INSUFFICIENT_STORAGE, "cluster capacity reached")
             }
@@ -385,6 +389,7 @@ fn legacy_node_state(draining: bool, disabled: bool) -> &'static str {
 enum NodeChange {
     Legacy { state: String },
     Flags { draining: bool, disabled: bool },
+    Placement { failure_domain: Value },
 }
 
 async fn set_node_state(
@@ -403,6 +408,14 @@ async fn set_node_state(
         },
         NodeChange::Flags { draining, disabled } => {
             cluster.set_node_state(id, draining, disabled).await?
+        }
+        NodeChange::Placement { failure_domain } => {
+            let label = match failure_domain {
+                Value::Null => None,
+                Value::String(label) => Some(label),
+                _ => return Err(Failure::Invalid.into()),
+            };
+            cluster.set_failure_domain(id, label).await?;
         }
     }
     Ok(Json(json!("OK")))
@@ -738,7 +751,7 @@ async fn process_get(
 ) -> Reply {
     let (_, job) = find_job(authorized(&app, &actor)?, &id).await?;
     Ok(Json(
-        json!({"id":id,"config":job.config,"metadata":job.metadata,"desired":job.desired,"assignment":job.assignment}),
+        json!({"id":id,"config":job.config,"metadata":job.metadata,"desired":job.desired,"assignment":job.assignment,"placement":job.requirements}),
     ))
 }
 
@@ -755,6 +768,21 @@ async fn save_job(cluster: &Cluster, key: String, job: Job, expected: u64) -> Re
     let config = job.config.clone();
     cluster.write(job_update(key, job, expected)).await?;
     Ok(Json(config))
+}
+
+async fn configure_job(cluster: &Cluster, key: String, job: Job, expected: u64) -> Reply {
+    if !job.requirements.groups_valid() {
+        return Err(ApiError::bad_request("invalid placement group"));
+    }
+    if job.requirements.has_groups() {
+        let config = job.config.clone();
+        cluster
+            .write_grouped_placement(job_update(key, job, expected))
+            .await?;
+        Ok(Json(config))
+    } else {
+        save_job(cluster, key, job, expected).await
+    }
 }
 
 fn job_update(key: String, mut job: Job, expected: u64) -> Action {
@@ -786,7 +814,8 @@ async fn process_add(
         .get("placement")
         .cloned()
         .map(serde_json::from_value)
-        .transpose()?
+        .transpose()
+        .map_err(|_| Failure::Invalid)?
         .unwrap_or_default();
     let config = normalize(config)?;
     reserve_config(&config, &mut requirements);
@@ -801,7 +830,7 @@ async fn process_add(
         created_at: 0,
         updated_at: 0,
     };
-    save_job(cluster, id, job, 0).await
+    configure_job(cluster, id, job, 0).await
 }
 
 async fn process_update(
@@ -818,13 +847,14 @@ async fn process_update(
         return Err(Failure::Invalid.into());
     }
     if let Some(value) = fields.get("placement") {
-        job.requirements = serde_json::from_value::<Requirements>(value.clone())?;
+        job.requirements =
+            serde_json::from_value::<Requirements>(value.clone()).map_err(|_| Failure::Invalid)?;
     }
     let old = job.config.as_object_mut().ok_or(Failure::Invalid)?;
     old.extend(fields.clone());
     job.config = normalize(job.config)?;
     reserve_config(&job.config, &mut job.requirements);
-    save_job(cluster, id, job, revision).await
+    configure_job(cluster, id, job, revision).await
 }
 
 async fn process_remove(

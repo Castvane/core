@@ -43,6 +43,17 @@ To reproduce the local four-node deployment with generated TLS material and real
 
 Advertise verified hardware encoders through the node.hardware_encoders setting. Workers check visible GPU inventory and FFmpeg's compiled encoder list before advertising them. Specify GPU memory by discovered device identifier under placement.capacity.gpu_memory. Validate the actual device and encoder with the intended FFmpeg command on each hardware target.
 
+### Placement groups
+
+- Set `placement.affinity` to a shared name to run pipeline stages on the same node. The first active lease anchors the group. A stage that cannot run on that node waits for a compatible placement.
+- Set `placement.failure_domain_group` to a shared name for redundant jobs. Assign a `failure_domain` label under `peers.<id>.node.labels` such as `rack-a` or `rack-b`. Each active job in the group uses a different label value. Unlabelled nodes are ineligible.
+
+Group names are scoped to the process domain and accept up to 128 bytes without whitespace. Both constraints can apply to one job. For example, use affinity within each pipeline and place one stage from each redundant pipeline in a shared failure-domain group. Read the resulting rules in the `placement` field of `GET /api/v3/cluster/process/{id}`. Assignment grants, renewals, dry runs and automatic rebalancing enforce the same constraints. A previous lease continues to reserve its node or failure domain until its fencing interval ends. A pending relocation reserves its destination while that request is in flight. A hard pin that conflicts with the group's recorded reservations returns 409. Stop a job and wait for its assignment to clear before changing its group.
+
+For an enrolled node, drain it and wait until its current and incoming assignments clear. Send `PUT /api/v3/cluster/node/{id}/state` with `{"failure_domain":"rack-b"}` to update the committed label, or use `null` to remove it. Return the node to service after inspecting the resulting labels.
+
+Upgrade every voter and worker before configuring groups. An upgraded leader returns 409 when a current member cannot confirm support. Preserve the supported version on all members while groups are configured. For planned maintenance on an affinity group, stop its stages and wait for their assignments to clear before pinning and starting them on another node.
+
 Automatic pressure rebalancing is disabled by default. To enable it, set `rebalance` to `{"above_percent":90,"below_percent":60,"cooldown_ms":60000}` in the cluster node file. This enables CPU pressure. Add a `memory` or `gpu` object with its own `above_percent` and `below_percent` to enable further signals. Memory uses the effective cgroup limit when it is tighter than host memory. GPU pressure uses the highest available utilization or memory-use percentage and applies to jobs that request GPU memory or encoders. A destination must report values at or below all applicable low watermarks. Upgrade all members and validate telemetry before adding the optional fields. Use the same settings on voters.
 
 The scheduler chooses one eligible destination for a process without a required node. It records the decision in Raft, stops renewing the old lease, and waits for the ownership handoff. Raft persists the cooldown across leader changes.

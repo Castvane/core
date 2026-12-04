@@ -47,6 +47,7 @@ use crate::StartupError;
 
 const MAX_MESSAGE: usize = 1_048_576;
 pub(super) const VERSION: &str = "/internal/cluster/v1";
+const PLACEMENT_GROUPS_PATH: &str = "/placement/groups";
 
 #[derive(Clone)]
 pub struct Network {
@@ -80,6 +81,19 @@ impl Network {
 
     pub(super) fn client(&self) -> reqwest::Client {
         self.transport.borrow().client.clone()
+    }
+
+    pub(super) async fn supports_placement_groups(&self, id: u64) -> bool {
+        let Some(peer) = self.peers.get(&id) else {
+            return false;
+        };
+        self.client()
+            .get(format!("{}{VERSION}{PLACEMENT_GROUPS_PATH}", peer.address))
+            .header("x-castvane-cluster", self.cluster.as_ref())
+            .timeout(Duration::from_secs(2))
+            .send()
+            .await
+            .is_ok_and(|response| response.status() == StatusCode::NO_CONTENT)
     }
 }
 
@@ -268,6 +282,10 @@ pub async fn serve(
         .nest(
             VERSION,
             Router::new()
+                .route(
+                    PLACEMENT_GROUPS_PATH,
+                    axum::routing::get(|| async { StatusCode::NO_CONTENT }),
+                )
                 .route(
                     "/read-fence",
                     post(|State(raft): State<Raft>| async move {

@@ -226,6 +226,55 @@ def media_running(node, owner=None):
             and (owner is None or value["assignment"]["node"] == owner) and value)
 
 
+def verify_placement_groups(leader, fixture, link_to_worker):
+    leader.call("POST", "/process", {
+        **fixture, "id": "invalid-group", "placement": {"affinity": "contains whitespace"},
+    }, expected=400)
+    link_to_worker.up.clear()
+    try:
+        eventually(lambda: leader.request("GET", "/api/v3/cluster/node/4/version")[0] == 503,
+                   "the leader could still reach the isolated worker")
+        problem = leader.call("POST", "/process", {
+            **fixture, "id": "unconfirmed-group", "placement": {"affinity": "p"},
+        }, expected=409)
+        assert "support placement groups" in " ".join(problem["details"])
+    finally:
+        link_to_worker.up.set()
+    leader.call("PUT", "/node/4/state", {"failure_domain": "rack-c"}, expected=409)
+    leader.call("PUT", "/node/4/state", {"state": "maintenance"})
+    leader.call("PUT", "/node/4/state", {"failure_domain": "rack-c"})
+    assert leader.call("GET", "/node/4/state")["labels"]["failure_domain"] == "rack-c"
+    leader.call("PUT", "/node/4/state", {"state": "online"})
+    jobs = [
+        ("affinity-anchor", {"affinity": "fixture-pipeline", "failure_domain_group": "fixture-redundancy", "node": 2}, 2),
+        ("affinity-peer", {"affinity": "fixture-pipeline", "preferred": 3}, 2),
+        ("spread-peer", {"failure_domain_group": "fixture-redundancy", "preferred": 3}, 4),
+    ]
+    for key, placement, expected in jobs:
+        leader.call("POST", "/process", {**fixture, "id": key, "placement": placement})
+
+        def assigned():
+            state = leader.call("GET", f"/process/{key}/state")
+            return state["exec"] == "running" and state["assignment"]["node"] == expected
+
+        eventually(assigned, f"{key} did not run on the node selected by its placement group")
+        observed = leader.call("GET", f"/process/{key}")["placement"]
+        assert placement.items() <= observed.items()
+    for key in ("affinity-peer", "spread-peer"):
+        preview = leader.call("PUT", "/reallocation", {"id": key, "node": 3, "dry_run": True})
+        assert preview["eligible_nodes"] == []
+        leader.call("PUT", "/reallocation", {"id": key, "node": 3}, expected=409)
+        assert leader.call("GET", f"/process/{key}/state")["exec"] == "running"
+    leader.call("PUT", "/process/affinity-peer", {"placement": {"affinity": "changed"}}, expected=409)
+    for key, _, _ in jobs:
+        leader.call("PUT", f"/process/{key}/command", {"command": "stop"})
+    for key, _, _ in jobs:
+        eventually(lambda: leader.call("GET", f"/process/{key}")["assignment"] is None,
+                   f"{key} retained its lease after stopping")
+        leader.call("DELETE", f"/process/{key}")
+    print("Pipeline affinity and failure-domain separation passed on real workers.", flush=True)
+
+
 def verify_transport_rotation(nodes, elected, links, root):
     rotated = root / "rotated-transport"
     rotated.mkdir()
@@ -444,7 +493,8 @@ def exercise(binary, root, upgrade_from=None, go_reference=None):
             str(node): {"address": f"https://127.0.0.1:{links[source, node].port}",
                    "certificate": str(root / f"{node}.pem"),
                    "playback_origin": f"https://worker-{node}.example.test",
-                   "node": {"name": f"node-{node}", "role": {1: "control", 4: "worker"}.get(node, "combined")}}
+                   "node": {"name": f"node-{node}", "role": {1: "control", 4: "worker"}.get(node, "combined"),
+                            "labels": {"failure_domain": "rack-b" if node == 4 else "rack-a"}}}
             for node in ids
         }
         peers["5"] = {"address": f"https://127.0.0.1:{expired_port}", "certificate": str(root / "5.pem")}
@@ -491,6 +541,22 @@ def exercise(binary, root, upgrade_from=None, go_reference=None):
                 member.options.write_text(json.dumps(options))
                 member.start()
                 leader_node = eventually(leader, "no quorum after rolling upgrade")
+                if voter == 2:
+                    if leader_node.id != voter:
+                        status, _ = leader_node.request("PUT", f"/api/v3/cluster/transfer/{voter}")
+                        if status == 200:
+                            leader_node = eventually(lambda: member if member.leader() else None,
+                                                     "upgraded voter did not take leadership")
+                        else:
+                            assert status == 404, "leadership handoff during the upgrade failed"
+                    if leader_node.id == voter:
+                        problem = leader_node.call("POST", "/process", {
+                            "id": "mixed-version-group",
+                            "input": [{"id": "input", "address": "testsrc2", "options": ["-f", "lavfi"]}],
+                            "output": [{"id": "output", "address": "-", "options": ["-f", "null"]}],
+                            "placement": {"affinity": "fixture-pipeline"},
+                        }, expected=409)
+                        assert "support placement groups" in " ".join(problem["details"])
                 assert leader_node.call("GET", "/db/kv/pre-upgrade")["value"] == "retained"
                 assert leader_node.call("GET", "/db/kv/pre-upgrade-67")["value"] == 67
                 leader_node.call("PUT", f"/db/kv/upgrade-step-{voter}", {"value": voter})
@@ -700,12 +766,13 @@ def exercise(binary, root, upgrade_from=None, go_reference=None):
         assert (worker.directory / "media" / "large.bin").read_bytes() == large
         assert not (worker.directory / "media" / "timed-out.bin").exists()
 
-        started = time.monotonic()
         video_config = {
             "id": "video", "autostart": True, "placement": {"preferred": 4},
             "input": [{"id": "input", "address": "testsrc2=size=64x64:rate=10", "options": ["-re", "-f", "lavfi"]}],
             "output": [{"id": "output", "address": "-", "options": ["-threads", "1", "-f", "null"]}],
         }
+        verify_placement_groups(leader_node, video_config, links[leader_node.id, 4])
+        started = time.monotonic()
         leader_node.call("POST", "/process", video_config)
         original = eventually(lambda: media_running(leader_node, 4), "learner never ran FFmpeg")
         jobs = leader_node.call("GET", "/node/4/process?id=video&filter=state")

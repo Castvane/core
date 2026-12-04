@@ -627,6 +627,11 @@ impl Cluster {
         let peer = self.peers.get(&id).ok_or(Failure::Invalid)?;
         self.quorum().await?;
         self.enrollment_allowed(id)?;
+        if self.local().await?.uses_placement_groups()
+            && !self.network.supports_placement_groups(id).await
+        {
+            return Err(Failure::PlacementUpgrade);
+        }
         tokio::time::timeout(
             Duration::from_secs(4),
             self.raft
@@ -675,6 +680,10 @@ impl Cluster {
             .machine()
             .await
             .map_err(|_| Failure::Unavailable)?;
+        if machine.data.uses_placement_groups() {
+            self.require_placement_groups(ids.iter().copied().collect())
+                .await?;
+        }
         for id in machine
             .membership
             .voter_ids()
@@ -695,6 +704,38 @@ impl Cluster {
         .await
         .map_err(|_| Failure::Uncertain)?
         .map_err(|_| Failure::Unavailable)?;
+        Ok(())
+    }
+
+    async fn require_placement_groups(&self, members: Vec<u64>) -> Result<(), Failure> {
+        use futures_util::{StreamExt, stream};
+        let mut results =
+            stream::iter(members)
+                .map(|id| async move {
+                    id == self.id || self.network.supports_placement_groups(id).await
+                })
+                .buffer_unordered(8);
+        while let Some(ready) = results.next().await {
+            if !ready {
+                return Err(Failure::PlacementUpgrade);
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) async fn write_grouped_placement(&self, action: Action) -> Result<(), Failure> {
+        let _update = self.topology.try_lock().map_err(|_| Failure::Conflict)?;
+        self.quorum().await?;
+        let members = self
+            .raft
+            .metrics()
+            .borrow_watched()
+            .membership_config
+            .nodes()
+            .map(|(id, _)| *id)
+            .collect();
+        self.require_placement_groups(members).await?;
+        self.write(action).await?;
         Ok(())
     }
 
@@ -757,6 +798,39 @@ impl Cluster {
         draining: bool,
         disabled: bool,
     ) -> Result<(), Failure> {
+        self.edit_node(id, |node, _| {
+            node.draining = draining;
+            node.disabled = disabled;
+            Ok(())
+        })
+        .await
+    }
+
+    pub(crate) async fn set_failure_domain(
+        &self,
+        id: u64,
+        label: Option<String>,
+    ) -> Result<(), Failure> {
+        if label.as_ref().is_some_and(|label| !valid_key(label)) {
+            return Err(Failure::Invalid);
+        }
+        self.edit_node(id, |node, state| {
+            Self::check_drained(state, id)?;
+            if let Some(label) = label {
+                node.labels.insert(model::FAILURE_DOMAIN.to_owned(), label);
+            } else {
+                node.labels.remove(model::FAILURE_DOMAIN);
+            }
+            Ok(())
+        })
+        .await
+    }
+
+    async fn edit_node(
+        &self,
+        id: u64,
+        edit: impl FnOnce(&mut Node, &Data) -> Result<(), Failure>,
+    ) -> Result<(), Failure> {
         let _update = self.topology.try_lock().map_err(|_| Failure::Conflict)?;
         self.quorum().await?;
         let machine = self
@@ -774,8 +848,7 @@ impl Cluster {
             .ok_or(Failure::Missing)?;
         let mut node: Node =
             serde_json::from_value(record.value.clone()).map_err(|_| Failure::Invalid)?;
-        node.draining = draining;
-        node.disabled = disabled;
+        edit(&mut node, &machine.data)?;
         node.updated_at = crate::engine::unix_now();
         let value = serde_json::to_value(node).map_err(|_| Failure::Invalid)?;
         self.write(Action::Put {
@@ -836,12 +909,7 @@ impl Cluster {
             .ok_or(Failure::Conflict)?;
         let node: Node =
             serde_json::from_value(record.value.clone()).map_err(|_| Failure::Invalid)?;
-        let reserved = state.records(Collection::Process).any(|(_, record)| {
-            let assignment = &record.value["assignment"];
-            assignment["node"].as_u64() == Some(id)
-                || assignment["relocate_to"].as_u64() == Some(id)
-        });
-        if !node.draining || reserved {
+        if !node.draining || state.node_has_assignment(id) {
             return Err(Failure::Conflict);
         }
         Ok(())
@@ -854,6 +922,7 @@ pub enum Failure {
     Missing,
     Conflict,
     EnrollmentExpired,
+    PlacementUpgrade,
     Full,
     Unavailable,
     Uncertain,

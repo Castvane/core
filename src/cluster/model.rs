@@ -5,6 +5,8 @@ use serde_json::Value;
 
 pub const MAX_VALUE: usize = 32 * 1024;
 pub const MAX_STATE: usize = 8 * 1024 * 1024;
+pub(super) const OWNERSHIP_GRACE_MS: u64 = 3000;
+pub(super) const FAILURE_DOMAIN: &str = "failure_domain";
 
 fn is_zero(value: &i64) -> bool {
     *value == 0
@@ -99,6 +101,25 @@ pub struct Requirements {
     pub protocols: BTreeSet<String>,
     pub storage: BTreeSet<String>,
     pub encoders: BTreeSet<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub affinity: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub failure_domain_group: Option<String>,
+}
+
+impl Requirements {
+    pub(crate) fn has_groups(&self) -> bool {
+        self.affinity.is_some() || self.failure_domain_group.is_some()
+    }
+
+    pub(crate) fn groups_valid(&self) -> bool {
+        self.affinity
+            .iter()
+            .chain(&self.failure_domain_group)
+            .all(|name| {
+                name.len() <= 128 && valid_key(name) && !name.chars().any(char::is_whitespace)
+            })
+    }
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -118,6 +139,14 @@ pub struct Job {
     pub created_at: i64,
     #[serde(default, skip_serializing_if = "is_zero")]
     pub updated_at: i64,
+}
+
+impl Job {
+    fn same_groups(&self, other: &Self) -> bool {
+        self.requirements.affinity == other.requirements.affinity
+            && self.requirements.failure_domain_group == other.requirements.failure_domain_group
+            && (!self.requirements.has_groups() || self.config["domain"] == other.config["domain"])
+    }
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -252,6 +281,86 @@ impl Data {
         self.collections.get(&collection)?.get(key)
     }
 
+    pub(super) fn uses_placement_groups(&self) -> bool {
+        self.records(Collection::Process).any(|(_, record)| {
+            let placement = &record.value["requirements"];
+            placement["affinity"].is_string() || placement["failure_domain_group"].is_string()
+        })
+    }
+
+    pub(super) fn node_has_assignment(&self, id: u64) -> bool {
+        self.records(Collection::Process).any(|(_, record)| {
+            let assignment = &record.value["assignment"];
+            assignment["node"].as_u64() == Some(id)
+                || assignment["relocate_to"].as_u64() == Some(id)
+        })
+    }
+
+    pub(super) fn placement_allows(&self, key: &str, job: &Job, id: u64, now: u64) -> bool {
+        let Some(node) = self
+            .get(Collection::Node, &id.to_string())
+            .and_then(|record| serde_json::from_value::<Node>(record.value.clone()).ok())
+        else {
+            return false;
+        };
+        if !eligible(id, &node, &job.requirements) {
+            return false;
+        }
+        let affinity_group = job.requirements.affinity.as_deref();
+        let spread_group = job.requirements.failure_domain_group.as_deref();
+        if affinity_group.is_none() && spread_group.is_none() {
+            return true;
+        }
+        let failure_domain = node
+            .labels
+            .get(FAILURE_DOMAIN)
+            .filter(|label| valid_key(label));
+        if spread_group.is_some() && failure_domain.is_none() {
+            return false;
+        }
+        let domain = job.config["domain"].as_str().unwrap_or_default();
+        for (other, record) in self.records(Collection::Process) {
+            if other == key
+                || record.value["config"]["domain"]
+                    .as_str()
+                    .unwrap_or_default()
+                    != domain
+            {
+                continue;
+            }
+            let requirements = &record.value["requirements"];
+            let same_pipeline = affinity_group
+                .is_some_and(|group| requirements["affinity"].as_str() == Some(group));
+            let same_spread = spread_group
+                .is_some_and(|group| requirements["failure_domain_group"].as_str() == Some(group));
+            if !same_pipeline && !same_spread {
+                continue;
+            }
+            let assignment = &record.value["assignment"];
+            let expired = assignment["expires_ms"]
+                .as_u64()
+                .is_some_and(|expires| expires.saturating_add(OWNERSHIP_GRACE_MS) <= now);
+            let active = assignment["node"].as_u64().filter(|_| !expired);
+            let incoming = assignment["relocate_to"].as_u64();
+            for other_id in active.into_iter().chain(incoming) {
+                if same_pipeline && other_id != id {
+                    return false;
+                }
+                if same_spread {
+                    let other_domain = self
+                        .get(Collection::Node, &other_id.to_string())
+                        .and_then(|peer| peer.value["labels"][FAILURE_DOMAIN].as_str());
+                    if other_domain.is_none_or(|other| {
+                        !valid_key(other) || Some(other) == failure_domain.map(String::as_str)
+                    }) {
+                        return false;
+                    }
+                }
+            }
+        }
+        true
+    }
+
     pub fn apply(&mut self, revision: u64, command: &Command) -> Applied {
         if command.version != 1 {
             return Applied::Invalid;
@@ -290,6 +399,9 @@ impl Data {
                     let Ok(mut job) = serde_json::from_value::<Job>(value) else {
                         return Applied::Invalid;
                     };
+                    if !job.requirements.groups_valid() {
+                        return Applied::Invalid;
+                    }
                     let configured_zone = job.config["zone"].as_str().unwrap_or_default();
                     if [configured_zone, job.requirements.zone.as_str()]
                         .into_iter()
@@ -302,9 +414,24 @@ impl Data {
                         return Applied::Invalid;
                     }
                     job.requirements.capacity.processes = 1;
-                    if let Some(previous) = old
-                        .and_then(|record| serde_json::from_value::<Job>(record.value.clone()).ok())
+                    let previous = old.and_then(|record| {
+                        serde_json::from_value::<Job>(record.value.clone()).ok()
+                    });
+                    if job.requirements.has_groups()
+                        && let Some(id) = job.requirements.node
+                        && previous.as_ref().is_none_or(|previous| {
+                            previous.requirements.node != Some(id) || !job.same_groups(previous)
+                        })
+                        // Configuration writes have no clock. Keep all recorded reservations
+                        // until the scheduler commits their release.
+                        && !self.placement_allows(key, &job, id, 0)
                     {
+                        return Applied::Conflict;
+                    }
+                    if let Some(previous) = previous {
+                        if previous.assignment.is_some() && !job.same_groups(&previous) {
+                            return Applied::Conflict;
+                        }
                         if let Some(lease) = &previous.assignment
                             && job.requirements.capacity != previous.requirements.capacity
                             && lease.resources != job.requirements.capacity
@@ -321,6 +448,17 @@ impl Data {
                         return Applied::Invalid;
                     };
                     value = document;
+                }
+                if *collection == Collection::Node
+                    && let Some(previous) = old
+                    && previous.value["labels"][FAILURE_DOMAIN] != value["labels"][FAILURE_DOMAIN]
+                    && (previous.value["draining"] != true
+                        || key
+                            .parse()
+                            .ok()
+                            .is_none_or(|id| self.node_has_assignment(id)))
+                {
+                    return Applied::Conflict;
                 }
                 let records = self.collections.entry(*collection).or_default();
                 if records.len() >= 2048 && !records.contains_key(key) {
@@ -448,25 +586,19 @@ impl Data {
                     return Applied::Conflict;
                 }
                 if !same
-                    && job
-                        .assignment
-                        .as_ref()
-                        .is_some_and(|old| old.expires_ms.saturating_add(3000) > *now_ms)
+                    && job.assignment.as_ref().is_some_and(|old| {
+                        old.expires_ms.saturating_add(OWNERSHIP_GRACE_MS) > *now_ms
+                    })
                 {
                     return Applied::Conflict;
                 }
                 if *node == 0 {
                     job.assignment = None;
                 } else {
-                    let Some(details) =
-                        self.get(Collection::Node, &node.to_string())
-                            .and_then(|record| {
-                                serde_json::from_value::<Node>(record.value.clone()).ok()
-                            })
-                    else {
+                    if self.get(Collection::Node, &node.to_string()).is_none() {
                         return Applied::Missing;
-                    };
-                    if !eligible(*node, &details, &job.requirements) {
+                    }
+                    if !self.placement_allows(key, &job, *node, *now_ms) {
                         return Applied::Conflict;
                     }
                     let mut free = capacity.clone();
@@ -532,6 +664,11 @@ impl Data {
                 let Ok(mut job) = serde_json::from_value::<Job>(record.value.clone()) else {
                     return Applied::Invalid;
                 };
+                if job.requirements.has_groups()
+                    && !self.placement_allows(key, &job, *destination, *now_ms)
+                {
+                    return Applied::Conflict;
+                }
                 let Some(assignment) = &mut job.assignment else {
                     return Applied::Conflict;
                 };
@@ -610,7 +747,7 @@ impl Data {
     }
 }
 
-pub fn eligible(id: u64, node: &Node, request: &Requirements) -> bool {
+fn eligible(id: u64, node: &Node, request: &Requirements) -> bool {
     node.role.runs_media()
         && !node.disabled
         && !node.draining
@@ -763,6 +900,128 @@ mod tests {
         );
         assert!(matches!(
             apply(&mut data, 9, assignment("first", 3, 1, 14001)),
+            Applied::Conflict
+        ));
+    }
+
+    #[test]
+    fn placement_groups_are_enforced_by_committed_assignments() {
+        let mut state = Data::default();
+        let nodes = state.collections.entry(Collection::Node).or_default();
+        for (id, labels) in [
+            ("1", serde_json::json!({"failure_domain":"rack-a"})),
+            ("2", serde_json::json!({"failure_domain":"rack-a"})),
+            ("3", serde_json::json!({"failure_domain":"rack-b"})),
+            ("4", serde_json::json!({})),
+        ] {
+            nodes.insert(
+                id.into(),
+                Record {
+                    revision: 1,
+                    value: serde_json::json!({"labels":labels}),
+                },
+            );
+        }
+        let processes = state.collections.entry(Collection::Process).or_default();
+        for (key, domain, requirements) in [
+            (
+                "pipeline",
+                "tenant",
+                serde_json::json!({"affinity":"camera"}),
+            ),
+            (
+                "encoder",
+                "tenant",
+                serde_json::json!({"affinity":"camera"}),
+            ),
+            (
+                "independent",
+                "other",
+                serde_json::json!({"affinity":"camera"}),
+            ),
+            (
+                "primary",
+                "tenant",
+                serde_json::json!({"failure_domain_group":"failover"}),
+            ),
+            (
+                "backup",
+                "tenant",
+                serde_json::json!({"failure_domain_group":"failover"}),
+            ),
+        ] {
+            processes.insert(key.into(), Record { revision: 1,
+                value: serde_json::json!({"config":{"id":key,"domain":domain},"desired":true,"requirements":requirements}) });
+        }
+        let mut assign = |index, key: &str, node, now| {
+            apply(
+                &mut state,
+                index,
+                Action::Assign {
+                    key: key.into(),
+                    revision: 1,
+                    node,
+                    now_ms: now,
+                    expires_ms: now + 8000,
+                    capacity: Capacity {
+                        processes: 8,
+                        ..Capacity::default()
+                    },
+                },
+            )
+        };
+        assert!(matches!(
+            assign(2, "pipeline", 1, 1000),
+            Applied::Updated(2)
+        ));
+        assert!(matches!(assign(3, "encoder", 2, 1000), Applied::Conflict));
+        assert!(matches!(assign(4, "encoder", 1, 1000), Applied::Updated(4)));
+        assert!(matches!(
+            assign(5, "independent", 2, 1000),
+            Applied::Updated(5)
+        ));
+        assert!(matches!(assign(6, "primary", 1, 1000), Applied::Updated(6)));
+        assert!(matches!(assign(7, "backup", 2, 1000), Applied::Conflict));
+        assert!(matches!(assign(8, "backup", 4, 1000), Applied::Conflict));
+        assert!(matches!(assign(9, "backup", 2, 11_999), Applied::Conflict));
+        assert!(matches!(
+            assign(10, "backup", 3, 11_999),
+            Applied::Updated(10)
+        ));
+        let backup: Job = serde_json::from_value(
+            state
+                .get(Collection::Process, "backup")
+                .unwrap()
+                .value
+                .clone(),
+        )
+        .unwrap();
+        let primary = state
+            .collections
+            .get_mut(&Collection::Process)
+            .unwrap()
+            .get_mut("primary")
+            .unwrap();
+        primary.value["assignment"]["relocate_to"] = 3.into();
+        assert!(!state.placement_allows("backup", &backup, 3, 12_000));
+        assert!(state.placement_allows("backup", &backup, 2, 12_000));
+        let mut edited = state
+            .get(Collection::Process, "pipeline")
+            .unwrap()
+            .value
+            .clone();
+        edited["requirements"]["affinity"] = "different".into();
+        assert!(matches!(
+            apply(
+                &mut state,
+                11,
+                Action::Put {
+                    collection: Collection::Process,
+                    key: "pipeline".into(),
+                    value: edited,
+                    expected: Some(1),
+                }
+            ),
             Applied::Conflict
         ));
     }

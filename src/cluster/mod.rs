@@ -63,6 +63,28 @@ pub struct Rebalance {
     pub above_percent: u8,
     pub below_percent: u8,
     pub cooldown_ms: u64,
+    pub memory: Option<PressureThreshold>,
+    pub gpu: Option<PressureThreshold>,
+}
+
+#[derive(Clone, Copy, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PressureThreshold {
+    pub above_percent: u8,
+    pub below_percent: u8,
+}
+
+impl Rebalance {
+    fn thresholds(&self, uses_gpu: bool) -> [Option<PressureThreshold>; 3] {
+        [
+            Some(PressureThreshold {
+                above_percent: self.above_percent,
+                below_percent: self.below_percent,
+            }),
+            self.memory,
+            self.gpu.filter(|_| uses_gpu),
+        ]
+    }
 }
 
 #[derive(Deserialize)]
@@ -120,8 +142,13 @@ impl Settings {
         if !valid_key(&settings.cluster)
             || !(8000..=30000).contains(&settings.lease_ms)
             || settings.rebalance.as_ref().is_some_and(|rule| {
-                rule.above_percent > 100
-                    || rule.below_percent >= rule.above_percent
+                rule.thresholds(true)
+                    .into_iter()
+                    .flatten()
+                    .any(|threshold| {
+                        threshold.above_percent > 100
+                            || threshold.below_percent >= threshold.above_percent
+                    })
                     || !(30_000..=3_600_000).contains(&rule.cooldown_ms)
             })
             || settings.id == 0

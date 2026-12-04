@@ -288,21 +288,22 @@ impl Cluster {
             let Some(current) = job.assignment.as_ref() else {
                 continue;
             };
-            if job.requirements.node.is_some()
-                || !job.desired
-                || observations
-                    .get(&current.node)
-                    .and_then(|node| node.cpu_pressure)
-                    .is_none_or(|pressure| pressure < f64::from(policy.above_percent))
+            if job.requirements.node.is_some() || !job.desired {
+                continue;
+            }
+            let uses_gpu = !job.requirements.encoders.is_empty()
+                || !job.requirements.capacity.gpu_memory.is_empty();
+            let thresholds = policy.thresholds(uses_gpu);
+            if !observations
+                .get(&current.node)
+                .is_some_and(|source| exceeds_pressure_limits(source, thresholds))
             {
                 continue;
             }
             let destination = observations.iter().find(|(id, observed)| {
                 let id = **id;
                 if id == current.node
-                    || observed
-                        .cpu_pressure
-                        .is_none_or(|pressure| pressure > f64::from(policy.below_percent))
+                    || !under_pressure_limits(observed, thresholds)
                     || !read_node(&state, id)
                         .is_some_and(|node| eligible(id, &node, &job.requirements))
                     || !supplies(observed, &job.requirements)
@@ -370,6 +371,51 @@ impl Cluster {
         }?;
         (report.observed_ms.abs_diff(now_ms()) < 4000).then_some(report)
     }
+}
+
+fn under_pressure_limits(
+    observation: &Observation,
+    thresholds: [Option<super::PressureThreshold>; 3],
+) -> bool {
+    observation
+        .pressures()
+        .into_iter()
+        .zip(thresholds)
+        .all(|(value, threshold)| {
+            threshold.is_none_or(|threshold| {
+                value.is_some_and(|value| value <= f64::from(threshold.below_percent))
+            })
+        })
+}
+
+fn exceeds_pressure_limits(
+    observation: &Observation,
+    thresholds: [Option<super::PressureThreshold>; 3],
+) -> bool {
+    observation
+        .pressures()
+        .into_iter()
+        .zip(thresholds)
+        .any(|(value, threshold)| {
+            value
+                .zip(threshold)
+                .is_some_and(|(value, threshold)| value >= f64::from(threshold.above_percent))
+        })
+}
+
+fn memory_pressure(host: &crate::ops::resources::Snapshot) -> Option<f64> {
+    let restricted = host
+        .cgroup_memory_limit
+        .filter(|limit| host.total_memory.is_none_or(|total| *limit < total));
+    if let Some(limit) = restricted {
+        return percent(host.cgroup_memory_used?, limit);
+    }
+    let total = host.total_memory?;
+    percent(total.saturating_sub(host.available_memory?), total)
+}
+
+fn percent(used: u64, capacity: u64) -> Option<f64> {
+    (capacity != 0).then(|| (used as f64 * 100.0 / capacity as f64).min(100.0))
 }
 
 fn remaining_capacity(
@@ -538,6 +584,25 @@ async fn telemetry(
             .filter(|(_, capacity)| *capacity > 0.0)
             .map(|(used, capacity)| used * 100.0 / capacity)
             .or(host.host_cpu_percent),
+        memory_pressure: memory_pressure(&host),
+        gpu_pressure: host
+            .gpus
+            .iter()
+            .take(16)
+            .flat_map(|gpu| {
+                [
+                    gpu.utilization,
+                    gpu.encoder,
+                    gpu.decoder,
+                    gpu.memory_used_bytes
+                        .zip(gpu.memory_bytes)
+                        .and_then(|(used, capacity)| percent(used, capacity)),
+                ]
+                .into_iter()
+                .flatten()
+            })
+            .filter(|value| (0.0..=100.0).contains(value))
+            .reduce(f64::max),
         capacity: Capacity {
             cpu: host.effective_cpus.map_or(0, |cpu| (cpu * 1000.0) as u64),
             memory: host
@@ -595,5 +660,56 @@ impl Network {
             bytes.extend_from_slice(&chunk);
         }
         serde_json::from_slice(&bytes).ok()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{cluster::Rebalance, ops::resources::Snapshot};
+
+    #[test]
+    fn rebalancing_checks_configured_memory_and_gpu_thresholds() {
+        let policy: Rebalance = serde_json::from_value(serde_json::json!({
+            "above_percent": 90, "below_percent": 60, "cooldown_ms": 60000,
+            "memory": {"above_percent": 80, "below_percent": 50},
+            "gpu": {"above_percent": 95, "below_percent": 40}
+        }))
+        .unwrap();
+        let mut observed = Observation {
+            cpu_pressure: Some(60.0),
+            memory_pressure: Some(80.0),
+            gpu_pressure: Some(95.0),
+            ..Observation::default()
+        };
+        assert!(exceeds_pressure_limits(&observed, policy.thresholds(false)));
+        observed.memory_pressure = Some(50.0);
+        assert!(!exceeds_pressure_limits(
+            &observed,
+            policy.thresholds(false)
+        ));
+        assert!(exceeds_pressure_limits(&observed, policy.thresholds(true)));
+        assert!(under_pressure_limits(&observed, policy.thresholds(false)));
+        assert!(!under_pressure_limits(&observed, policy.thresholds(true)));
+        observed.gpu_pressure = None;
+        assert!(!under_pressure_limits(&observed, policy.thresholds(true)));
+        observed.gpu_pressure = Some(40.0);
+        assert!(under_pressure_limits(&observed, policy.thresholds(true)));
+    }
+
+    #[test]
+    fn memory_pressure_prefers_a_tighter_cgroup_limit() {
+        let mut host = Snapshot {
+            total_memory: Some(1000),
+            available_memory: Some(800),
+            cgroup_memory_limit: Some(200),
+            cgroup_memory_used: Some(170),
+            ..Snapshot::default()
+        };
+        assert_eq!(memory_pressure(&host), Some(85.0));
+        host.cgroup_memory_used = None;
+        assert_eq!(memory_pressure(&host), None);
+        host.cgroup_memory_limit = Some(2000);
+        assert_eq!(memory_pressure(&host), Some(20.0));
     }
 }

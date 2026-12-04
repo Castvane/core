@@ -73,9 +73,19 @@ impl Capacity {
 pub struct Observation {
     pub capacity: Capacity,
     pub cpu_pressure: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub memory_pressure: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub gpu_pressure: Option<f64>,
     pub protocols: BTreeSet<String>,
     pub storage: BTreeSet<String>,
     pub encoders: BTreeSet<String>,
+}
+
+impl Observation {
+    pub(super) fn pressures(&self) -> [Option<f64>; 3] {
+        [self.cpu_pressure, self.memory_pressure, self.gpu_pressure]
+    }
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]

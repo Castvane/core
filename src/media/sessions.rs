@@ -12,6 +12,10 @@ use zeroize::Zeroizing;
 
 use super::storage::{Error, now_secs};
 
+const COLLECTORS: &[&str] = &["hls", "http", "rtmp", "srt", "flv", "dash"];
+const MAX_HISTORY_REFERENCES: usize = 8192;
+const MEBIBYTE: u64 = 1024 * 1024;
+
 #[derive(Clone)]
 pub struct Limits {
     pub enabled: bool,
@@ -54,9 +58,27 @@ impl Limits {
 #[derive(Default)]
 struct Active {
     data: HashMap<String, Session>,
-    totals: HashMap<String, (u64, u64)>,
+    finished: HashMap<&'static str, Totals>,
+    references: HashMap<(&'static str, String), Totals>,
     deadline: Option<Instant>,
     streams: HashMap<String, Instant>,
+}
+
+#[derive(Clone, Copy, Default)]
+struct Totals {
+    sessions: u64,
+    bytes: u64,
+}
+
+impl Totals {
+    fn record(&mut self, bytes: u64) {
+        self.sessions = self.sessions.saturating_add(1);
+        self.bytes = self.bytes.saturating_add(bytes);
+    }
+
+    fn wire(self) -> Value {
+        json!({"sessions":self.sessions,"traffic_rx_mb":0,"traffic_tx_mb":self.bytes / MEBIBYTE})
+    }
 }
 
 struct Session {
@@ -101,7 +123,7 @@ pub struct TokenRequest {
     #[serde(default, rename = "match")]
     pub scope: String,
     #[serde(default)]
-    pub remote: Vec<String>,
+    pub remote: Option<Vec<String>>,
     #[serde(default)]
     pub extra: Value,
     pub ttl_sec: u64,
@@ -142,16 +164,16 @@ impl Sessions {
         domain: &str,
         request: &mut TokenRequest,
     ) -> Result<(), Error> {
+        let remote = request.remote.as_deref().unwrap_or_default();
         if request.ttl_sec == 0
             || request.ttl_sec > 604_800
             || request.scope.len() > 1024
-            || request.remote.len() > 16
+            || remote.len() > 16
         {
             return Err(Error::Invalid);
         }
         glob::Pattern::new(&request.scope).map_err(|_| Error::Invalid)?;
-        let remote = request
-            .remote
+        let remote = remote
             .iter()
             .map(|value| {
                 value
@@ -217,9 +239,25 @@ impl Sessions {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let idle = self.limits.idle;
-        active
-            .data
-            .retain(|_, item| item.transfers > 0 || item.touched.elapsed() < idle);
+        let Active {
+            data,
+            finished,
+            references,
+            ..
+        } = &mut *active;
+        data.retain(|_, item| {
+            if item.transfers > 0 || item.touched.elapsed() < idle {
+                return true;
+            }
+            if self.limits.enabled {
+                finished.entry(item.protocol).or_default().record(item.tx);
+                let key = (item.protocol, item.reference.clone());
+                if references.len() < MAX_HISTORY_REFERENCES || references.contains_key(&key) {
+                    references.entry(key).or_default().record(item.tx);
+                }
+            }
+            false
+        });
         active
     }
 
@@ -261,10 +299,6 @@ impl Sessions {
                     transfers: 0,
                 },
             );
-            if active.totals.len() < 8192 || active.totals.contains_key(reference) {
-                let value = active.totals.entry(reference.to_owned()).or_default();
-                value.0 = value.0.saturating_add(1);
-            }
             id
         };
         let session = active.data.get_mut(&id).ok_or(Error::Unavailable)?;
@@ -282,40 +316,50 @@ impl Sessions {
 
     pub fn view(&self, collectors: &str, summary: bool) -> Value {
         let state = self.state();
-        let selection: Vec<_> = if collectors.is_empty() {
-            vec!["hls", "http", "rtmp", "srt", "flv", "dash"]
+        let selection: Vec<_> = if collectors == "all" {
+            COLLECTORS.to_vec()
         } else {
             collectors.split(',').take(32).collect()
         };
         let mut result = json!({});
         for protocol in selection {
-            if !["hls", "http", "rtmp", "srt", "flv", "dash"].contains(&protocol) {
+            if result.get(protocol).is_some() {
                 continue;
             }
+            let enabled = self.limits.enabled && COLLECTORS.contains(&protocol);
             let mut total_rate = 0.0;
-            let list:Vec<_>=state.data.iter().filter(|(_,s)|s.protocol==protocol && self.limits.enabled)
+            let list:Vec<_>=state.data.iter().filter(|(_,s)|s.protocol==protocol && enabled)
                 .map(|(id,s)| {
                     let elapsed=now_secs(SystemTime::now()).saturating_sub(s.created).max(1);
-                    let rate=s.tx as f64 * 0.008 / elapsed as f64;
+                    let rate=s.tx as f64 / (128.0 * elapsed as f64);
                     total_rate+=rate;
                     let mut item=json!({"id":id,"reference":s.reference,"created_at":s.created,"local":"","remote":"","extra":{},
                         "bytes_rx":0,"bytes_tx":s.tx,"bandwidth_rx_kbit":0,"bandwidth_tx_kbit":rate});
                     if protocol=="hls" {item["hls"]=json!({"hls_variants":[],"hls_segments":{"requests":s.requests},
-                        "http_status":{},"bandwidth_tx_bits":{"min":0,"max":0,"avg":rate*1000.0}});}
+                        "http_status":{},"bandwidth_tx_bits":{"min":0,"max":0,"avg":rate*1024.0}});}
                     item
                 }).collect();
             if summary {
                 let count = list.len();
-                let references: serde_json::Map<_, _> = if protocol == "hls" {
-                    state.totals.iter().map(|(key,(count,bytes))|
-                    (key.clone(),json!({"sessions":count,"traffic_rx_mb":0,"traffic_tx_mb":bytes/1_000_000}))).collect()
-                } else {
-                    Default::default()
-                };
+                let references: serde_json::Map<_, _> = state
+                    .references
+                    .iter()
+                    .filter(|((collector, _), _)| *collector == protocol)
+                    .map(|((_, name), counts)| (name.clone(), counts.wire()))
+                    .collect();
+                let mut history = state
+                    .finished
+                    .get(protocol)
+                    .copied()
+                    .unwrap_or_default()
+                    .wire();
+                history["reference"] = json!(references);
+                history["local"] = json!({});
+                history["remote"] = json!({});
                 result[protocol] = json!({"active":{"list":list,"sessions":count,"bandwidth_rx_mbit":0,
-                    "bandwidth_tx_mbit":total_rate/1000.0,"max_sessions":self.limits.total,
-                    "max_bandwidth_rx_mbit":0,"max_bandwidth_tx_mbit":self.limits.total_rate/125_000},
-                    "summary":{"remote":{},"local":{},"reference":references}});
+                    "bandwidth_tx_mbit":total_rate/1024.0,"max_sessions":if enabled {self.limits.total} else {0},
+                    "max_bandwidth_rx_mbit":0,"max_bandwidth_tx_mbit":if enabled {self.limits.total_rate as f64 / 131072.0} else {0.0}},
+                    "summary":history});
             } else {
                 result[protocol] = json!(list);
             }
@@ -335,11 +379,12 @@ impl Sessions {
                 .filter(|s| s.protocol == "hls" && s.reference.starts_with(reference))
                 .count(),
             state
-                .totals
+                .references
                 .iter()
-                .filter(|(key, _)| key.starts_with(reference))
-                .map(|(_, v)| v.0)
-                .sum(),
+                .filter(|((protocol, key), _)| *protocol == "hls" && key.starts_with(reference))
+                .fold(0u64, |total, (_, stats)| {
+                    total.saturating_add(stats.sessions)
+                }),
         )
     }
 }
@@ -364,9 +409,6 @@ impl Transfer {
                 now,
             )?;
             let reference = session.reference.clone();
-            if let Some(value) = state.totals.get_mut(&reference) {
-                value.1 = value.1.saturating_add(bytes as u64);
-            }
             at = at.max(pace(
                 &mut state.deadline,
                 self.owner.limits.total_rate,
@@ -426,4 +468,36 @@ fn pace(
     }
     *deadline = Some(next);
     Ok(next)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn session_history_counts_expired_sessions_by_collector() {
+        let limits = Limits::from_document(&json!({"session_timeout_sec":2})).unwrap();
+        let sessions = Arc::new(Sessions::new(limits, Zeroizing::new(vec![1; 32])));
+        let hls = sessions.open(None, "hls", "/live").unwrap();
+        let http = sessions.open(None, "http", "/live").unwrap();
+        hls.account(2 * MEBIBYTE as usize).await.unwrap();
+        http.account(MEBIBYTE as usize).await.unwrap();
+        assert_eq!(sessions.counts("/live"), (1, 0));
+        assert_eq!(sessions.view("hls", true)["hls"]["summary"]["sessions"], 0);
+        drop((hls, http));
+        for session in sessions.state().data.values_mut() {
+            session.touched -= Duration::from_secs(3);
+        }
+        let view = sessions.view("hls,http,unknown", true);
+        assert_eq!(view["hls"]["active"]["sessions"], 0);
+        assert_eq!(view["hls"]["summary"]["sessions"], 1);
+        assert_eq!(
+            view["hls"]["summary"]["reference"]["/live"]["traffic_tx_mb"],
+            2
+        );
+        assert_eq!(view["http"]["summary"]["traffic_tx_mb"], 1);
+        assert_eq!(view["unknown"]["active"]["max_sessions"], 0);
+        assert_eq!(sessions.counts("/live"), (0, 1));
+        assert_eq!(sessions.view("", false), json!({"": []}));
+    }
 }

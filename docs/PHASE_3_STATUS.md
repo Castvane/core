@@ -22,11 +22,11 @@ The methods below are registered under `/api/v3`. Control routes use Phase 1 aut
 | `/fs/{storage}` | GET, DELETE | List or delete glob matches. A single `*` stays within a path component, and `**` traverses directories. Size filters at or below zero leave that bound open. Modification filters use inclusive Unix seconds. Listing defaults to oldest first, and supports `sort=name`, `sort=size`, and `order=desc`. Deletion requires a glob and returns the names actually removed. |
 | `/fs/{storage}/{path}` | GET, HEAD, PUT, DELETE | File bytes and metadata headers, including ranged HEAD. A `filename` query supplies an RFC 8187 attachment name. PUT accepts a byte stream and returns 201 on create or 204 on replacement, with `Content-Location` containing the file API path. DELETE returns the legacy text result. |
 | `/rtmp`, `/rtmp/channels` | GET | Active publisher names and publisher/subscriber details respectively. |
-| `/rtmp/disconnect` | PUT | Disconnect by `path`. A literal `*` disconnects all. |
+| `/rtmp/disconnect` | PUT | Disconnect by `path`. A literal `*` disconnects all. An omitted or empty path leaves publishers connected. |
 | `/srt`, `/srt/channels` | GET | Active SRT channels with legacy connection envelopes and available counters. |
 | `/srt/disconnect` | PUT | Disconnect active SRT channels. |
-| `/session`, `/session/active` | GET | Summary or active sessions by comma-separated `collectors`. |
-| `/session/token/{username}` | PUT | Batch of viewer token requests with `match`, `remote`, `ttl_sec` and optional `extra`. |
+| `/session`, `/session/active` | GET | Summary or active sessions by comma-separated `collectors`. Missing or empty `collectors` returns the empty-string collector, as in the pinned reference. Unknown collectors return empty entries. Castvane also accepts `collectors=all`. |
+| `/session/token/{username}` | PUT | Batch of viewer token requests with `match`, `remote`, `ttl_sec` and optional `extra`. Omitted or null `remote` places no address restriction. Castvane signs and validates its own viewer tokens. |
 | `/widget/process/{id}` | GET | Public uptime and viewer totals with optional `domain`. |
 | `/alias` | GET, POST, PUT | List, add or replace ordered `{pattern,target}` rules. |
 | `/alias/rule` | GET, PUT, DELETE | Read, update or delete a rule identified by the `pattern` query parameter. |
@@ -46,6 +46,8 @@ CASTVANE_TEST_FFMPEG=/path/to/ffmpeg CASTVANE_TEST_FFPROBE=/path/to/ffprobe \
 ```
 
 Swagger JSON is served at `/api/swagger/doc.json`. The corresponding public HTTP-FLV mount defaults to `/rtmp/{path}` when enabled.
+
+Session summaries include active counts, bandwidth and limits, and completed session and traffic totals. Core tracks completed HTTP media sessions in memory by collector and reference. Native RTMP and SRT summaries include active companion connections. Core does not store remote addresses in session history or derive past native sessions from live counters.
 
 ## Deployment
 
@@ -113,7 +115,7 @@ The transport fixture also reports elapsed time from FFmpeg launch to publisher 
 
 The local matrix ran formatting, Clippy with warnings denied, 29 non-ignored tests, the two service integration tests, the release build and the smoke test. The workflow runs these checks, including MediaMTX and S3 interoperability, on native AMD64 and ARM64. Both runners passed on `37b86ff`. Check the branch's current run for newer commits. [Verified native run](https://github.com/KingIronMan2011/restreamer-core/actions/runs/45775682315) · [Rust branch CI](https://github.com/KingIronMan2011/restreamer-core/actions/workflows/rust.yml?query=branch%3Arust).
 
-`scripts/differential-media.py` passed 26 comparisons against a locally running copy of the pinned Go reference. It covers storage discovery, upload locations, ranged HEAD and GET, Unicode downloads, list filters and sorting, directory-aware bulk deletion, alias management, and error formats. Bulk deletion rechecks the selected file version. Disk and memory serialize the check and deletion against other Core writes. S3 checks immediately before deleting. Legacy public alias authorization can differ when Go IAM controls are enabled. RustSec reported no vulnerable dependencies and two unmaintained transitive crates (`chrono` and `humantime`) without fixed upgrades.
+`scripts/differential-media.py` passed 39 comparisons with disabled transports and 40 with both listeners enabled against a locally running copy of the pinned Go reference. It covers storage discovery, upload locations, ranged HEAD and GET, Unicode downloads, list filters and sorting, directory-aware bulk deletion, alias management, session summaries, token responses, idle transport inventories and error formats. Bulk deletion rechecks the selected file version. Disk and memory serialize the check and deletion against other Core writes. S3 checks immediately before deleting. Legacy public alias authorization can differ when Go IAM controls are enabled. RustSec reported no vulnerable dependencies and two unmaintained transitive crates (`chrono` and `humantime`) without fixed upgrades.
 
 For browser acceptance with each pinned UI in [Bootstrap decisions](BOOTSTRAP.md), connect the unchanged UI to a disposable Core and sign in. Note any existing Core version gate. Create an FFmpeg source with a local fixture, check source and player configuration, then try HLS and DASH playback with a clean browser profile. Publish RTMP and encrypted SRT from a local FFmpeg process and try native playback as well as the HTTP-FLV view. Read channel and session statistics during simultaneous viewing, disconnect a publisher and reconnect. Inspect storage browsing, uploads, bounded reads, expired access, alias changes, process cleanup and unauthorized requests. Record exact UI/Core versions and browser behavior. Browser acceptance is unverified.
 

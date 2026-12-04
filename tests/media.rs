@@ -816,6 +816,14 @@ async fn transport_interoperability(protocols: &[&str], encrypted_srt: bool) {
         discovery["capabilities"]["transports"],
         json!({"rtmp":true,"rtmps":true,"srt":true,"http_flv":true})
     );
+    for path in [
+        "/api/v3/rtmp",
+        "/api/v3/rtmp/channels",
+        "/api/v3/srt",
+        "/api/v3/srt/channels",
+    ] {
+        assert_eq!(fixture.json(200, "GET", path, None).await, json!([]));
+    }
     let srt_ffmpeg =
         std::env::var_os("PHASE3_SRT_FFMPEG_BINARY").unwrap_or_else(|| "ffmpeg".into());
     for &wire in protocols {
@@ -886,6 +894,43 @@ async fn transport_interoperability(protocols: &[&str], encrypted_srt: bool) {
             .spawn()
             .unwrap();
         wait_channel(&fixture, protocol, true).await;
+        if protocol == "rtmp" {
+            assert_eq!(
+                fixture
+                    .json(200, "PUT", "/api/v3/rtmp/disconnect", None)
+                    .await,
+                "OK"
+            );
+            assert_eq!(
+                fixture
+                    .json(
+                        200,
+                        "PUT",
+                        "/api/v3/rtmp/disconnect?path=/live/missing",
+                        None
+                    )
+                    .await,
+                "OK"
+            );
+            wait_channel(&fixture, protocol, true).await;
+        }
+        let summary = fixture
+            .json(
+                200,
+                "GET",
+                &format!("/api/v3/session?collectors={protocol}"),
+                None,
+            )
+            .await;
+        let active = &summary[protocol]["active"];
+        assert!(
+            active["list"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|entry| { entry["extra"]["publisher"] == true && entry["remote"] == "" })
+        );
+        assert!(active["bandwidth_rx_mbit"].is_number() && active["bandwidth_tx_mbit"].is_number());
         println!(
             "{wire} publisher launch to channel inventory: {:.2} s",
             publisher_started.elapsed().as_secs_f64()

@@ -474,19 +474,41 @@ async fn session_view(app: &App, collectors: &str, summary: bool) -> JsonRespons
                 continue;
             }
             if let Ok(connections) = transport.connections(protocol).await {
-                let list:Vec<_>=connections.iter().map(|conn| {
-                    let seconds=now_secs(std::time::SystemTime::now()).saturating_sub(conn.created).max(1);
+                let now = now_secs(std::time::SystemTime::now());
+                let mut rx_rate = 0.0;
+                let mut tx_rate = 0.0;
+                let list: Vec<_> = connections.iter().map(|conn| {
+                    let seconds = now.saturating_sub(conn.created).max(1) as f64;
+                    let rx = conn.rx as f64 / (128.0 * seconds);
+                    let tx = conn.tx as f64 / (128.0 * seconds);
+                    rx_rate += rx;
+                    tx_rate += tx;
                     json!({"id":conn.id,"reference":conn.path,"created_at":conn.created,"local":"","remote":"",
                         "extra":{"publisher":conn.publisher},"bytes_rx":conn.rx,"bytes_tx":conn.tx,
-                        "bandwidth_rx_kbit":conn.rx as f64 *0.008/seconds as f64,
-                        "bandwidth_tx_kbit":conn.tx as f64 *0.008/seconds as f64})
+                        "bandwidth_rx_kbit":rx,"bandwidth_tx_kbit":tx})
                 }).collect();
                 if summary {
                     view[protocol]["active"]["sessions"] = json!(list.len());
                     view[protocol]["active"]["list"] = json!(list);
+                    view[protocol]["active"]["bandwidth_rx_mbit"] = json!(rx_rate / 1024.0);
+                    view[protocol]["active"]["bandwidth_tx_mbit"] = json!(tx_rate / 1024.0);
                 } else {
                     view[protocol] = json!(list);
                 }
+            }
+        }
+    }
+    if summary {
+        for protocol in ["rtmp", "srt"] {
+            if let Some(collector) = view.get_mut(protocol)
+                && !app
+                    .media
+                    .transport
+                    .as_ref()
+                    .is_some_and(|transport| transport.enabled(protocol))
+            {
+                collector["active"]["max_sessions"] = json!(0);
+                collector["active"]["max_bandwidth_tx_mbit"] = json!(0);
             }
         }
     }
@@ -544,9 +566,13 @@ pub async fn widget(
     let job = entry.job();
     let runtime = entry.snapshot();
     let (current, total) = app.media.sessions.counts(&job.config.reference);
+    let uptime = if runtime.execution == crate::engine::Execution::Running {
+        runtime.launched.map_or(0, |at| at.elapsed().as_secs())
+    } else {
+        0
+    };
     Ok(Json(
-        json!({"current_sessions":current,"total_sessions":total,
-        "uptime":runtime.launched.map_or(0,|at|at.elapsed().as_secs())}),
+        json!({"current_sessions":current,"total_sessions":total,"uptime":uptime}),
     ))
 }
 

@@ -11,7 +11,7 @@ import urllib.request
 import uuid
 
 
-def snapshot(origin, username, password, name):
+def snapshot(origin, username, password, name, enabled_transports=False):
     token = None
 
     def call(method, path, expected=200, data=None, binary=False, extra=None):
@@ -45,6 +45,39 @@ def snapshot(origin, username, password, name):
     rule = {"pattern": f"^{alias}$", "target": target}
     lookup = f"{root}/alias/rule?" + urllib.parse.urlencode({"pattern": rule["pattern"]})
     summary = {}
+    summary["default session summary"] = as_json("GET", f"{root}/session")
+    summary["default active sessions"] = as_json("GET", f"{root}/session/active")
+    collectors = urllib.parse.urlencode({"collectors": "unknown,, other,unknown"})
+    summary["unknown collectors summary"] = as_json("GET", f"{root}/session?{collectors}")
+    summary["unknown collectors active"] = as_json("GET", f"{root}/session/active?{collectors}")
+    for service in ("rtmp", "srt"):
+        for method, suffix in (("GET", ""), ("GET", "/channels"), ("PUT", "/disconnect")):
+            path = f"{root}/{service}{suffix}"
+            label = f"{method} {service}{suffix}"
+            if enabled_transports:
+                summary[f"idle {label}"] = as_json(method, path)
+            else:
+                summary[f"disabled {label}"] = sorted(as_json(method, path, 404))
+        if enabled_transports and service == "rtmp":
+            summary["idle RTMP named disconnect"] = as_json(
+                "PUT", f"{root}/rtmp/disconnect?path=%2Flive%2Fmissing",
+            )
+    summary["unknown session identity"] = sorted(
+        as_json("PUT", f"{root}/session/token/{name}", 404, [{"ttl_sec": 30}]),
+    )
+    identity = f"{root}/iam/user"
+    as_json("POST", identity, 200, {
+        "name": name, "auth": {"api": {"userpass": uuid.uuid4().hex},
+                                "services": {"session": [uuid.uuid4().hex]}},
+    })
+    try:
+        issued, = as_json("PUT", f"{root}/session/token/{name}", 200, [
+            {"match": "/clip*", "remote": None, "ttl_sec": 120},
+        ])
+    finally:
+        as_json("DELETE", f"{identity}/{name}")
+    summary["session token response fields"] = (sorted(issued), bool(issued.get("token")))
+    summary["session token nullable remote"] = issued["remote"]
     summary["filesystem keys"] = sorted({key for item in as_json("GET", f"{root}/fs")
                                             for key in item.keys()})
     upload, _ = call("PUT", fspath, 201, b"0123456789", True)
@@ -119,6 +152,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("go_url")
     parser.add_argument("rust_url")
+    parser.add_argument("--enabled-transports", action="store_true",
+                        help="compare two fixtures with RTMP and SRT enabled and no publishers")
     args = parser.parse_args()
     origins = [value.rstrip("/") for value in (args.go_url, args.rust_url)]
     for origin in origins:
@@ -129,7 +164,8 @@ def main():
     username = os.environ["PHASE1_TEST_USERNAME"]
     password = os.environ["PHASE1_TEST_PASSWORD"]
     name = "phase3-" + uuid.uuid4().hex
-    go, rust = (snapshot(origin, username, password, name) for origin in origins)
+    go, rust = (snapshot(origin, username, password, name, args.enabled_transports)
+                for origin in origins)
     differences = [check for check in go if go[check] != rust[check]]
     for check in differences:
         print(f"{check}: Go={go[check]!r}, Rust={rust[check]!r}")

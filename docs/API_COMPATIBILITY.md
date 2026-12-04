@@ -112,6 +112,8 @@ The process, media and operations rows are available with the limits recorded in
 
 See the [media API matrix](PHASE_3_STATUS.md#rest-api) for methods, query fields, storage and alias contracts, feature gates, media mounts and known interoperability limits.
 
+The session APIs retain the exact collector keys supplied by the client, including empty and unknown names. Castvane also accepts `collectors=all` for the supported collectors. Native transport inventories and disconnect operations require an enabled listener. Empty inventories return `[]`. Castvane reports available transport counters and has independent session-token signing, with the original v3 request and response fields.
+
 Storage writes on the v3 file route return a path-only `Content-Location`. The Go reference includes the request query string. Castvane omits it so request parameters are never echoed in the response header. The API supports single-part and bounded multipart byte ranges. The pinned Go server returns 501 for multipart ranges.
 
 ## Metrics
@@ -131,6 +133,8 @@ bash scripts/test-differential.sh /path/to/pinned/go/core target/release/restrea
 The follow-up suite passed 75 checks across discovery, configuration, process control, storage, IAM, zones, event stream negotiation and the process-state metric descriptor.
 
 Run `python3 scripts/test-cluster.py /path/to/castvane --go-reference /path/to/pinned/go/core` to compare empty KV and lock lists, empty relocation requests and unauthenticated lock access. The fixture also checks the intentional snapshot format difference and exercises nonempty records and relocation on Castvane's isolated four-node cluster.
+
+Run the same differential harness with `CASTVANE_DIFF_MEDIAMTX=/path/to/mediamtx` to compare enabled idle RTMP and SRT listener contracts on loopback. The disabled-listener checks run in the default invocation.
 
 ## Phase 6 documentation and GraphQL
 

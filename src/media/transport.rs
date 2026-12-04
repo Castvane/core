@@ -453,6 +453,9 @@ impl Transport {
         if !self.enabled(protocol) {
             return Err(Error::Missing);
         }
+        if path.is_empty() {
+            return Ok(());
+        }
         for protocol in self.wire_protocols(protocol).into_iter().flatten() {
             for connection in
                 connections(&self.client, &self.endpoint, &self.policy.admin, protocol).await?

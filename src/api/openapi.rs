@@ -646,15 +646,34 @@ fn media_paths(spec: &mut Value) {
         "properties":{"name":{"type":"string"},"socketid":{"type":"integer"},
             "subscriber":{"type":"array","items":{"type":"integer"}},"connections":{"type":"object"},
             "log":{"type":"object"}}}});
-    schemas["SessionSummary"] = json!({"type":"object","additionalProperties":{"type":"object"}});
-    schemas["ActiveSessions"] =
-        json!({"type":"object","additionalProperties":{"type":"array","items":{"type":"object"}}});
+    schemas["SessionSummary"] = json!({"type":"object","additionalProperties":{
+        "type":"object","required":["active","summary"],"properties":{
+            "active":{"type":"object","required":["list","sessions","bandwidth_rx_mbit","bandwidth_tx_mbit","max_sessions","max_bandwidth_rx_mbit","max_bandwidth_tx_mbit"],"properties":{
+                "list":{"type":"array","items":{"$ref":"#/components/schemas/ActiveSession"}},
+                "sessions":{"type":"integer"},"max_sessions":{"type":"integer"},
+                "bandwidth_rx_mbit":{"type":"number"},"bandwidth_tx_mbit":{"type":"number"},
+                "max_bandwidth_rx_mbit":{"type":"number"},"max_bandwidth_tx_mbit":{"type":"number"}
+            }},
+            "summary":{"type":"object","required":["sessions","traffic_rx_mb","traffic_tx_mb","reference","remote","local"],"properties":{
+                "sessions":{"type":"integer"},"traffic_rx_mb":{"type":"integer"},"traffic_tx_mb":{"type":"integer"},
+                "reference":{"type":"object","additionalProperties":{"type":"object"}},
+                "remote":{"type":"object"},"local":{"type":"object"}
+            }}
+        }
+    }});
+    schemas["ActiveSessions"] = json!({"type":"object","additionalProperties":{"type":"array","items":{"$ref":"#/components/schemas/ActiveSession"}}});
+    schemas["ActiveSession"] = json!({"type":"object","required":["id","reference","created_at","local","remote","extra","bytes_rx","bytes_tx","bandwidth_rx_kbit","bandwidth_tx_kbit"],"properties":{
+        "id":{"type":"string"},"reference":{"type":"string"},"created_at":{"type":"integer"},
+        "local":{"type":"string"},"remote":{"type":"string"},"extra":{"type":"object"},
+        "bytes_rx":{"type":"integer"},"bytes_tx":{"type":"integer"},
+        "bandwidth_rx_kbit":{"type":"number"},"bandwidth_tx_kbit":{"type":"number"},"hls":{"type":"object"}
+    }});
 
     schemas["Alias"] = json!({"type":"object","required":["pattern","target"],
         "properties":{"pattern":{"type":"string"},"target":{"type":"string"}}});
     schemas["Aliases"] = json!({"type":"array","items":{"$ref":"#/components/schemas/Alias"}});
     schemas["ViewerTokens"] = json!({"type":"array","items":{"type":"object",
-        "properties":{"match":{"type":"string"},"remote":{"type":"array","items":{"type":"string"}},"ttl_sec":{"type":"integer"},"extra":{},
+        "properties":{"match":{"type":"string"},"remote":{"type":["array","null"],"items":{"type":"string"}},"ttl_sec":{"type":"integer","minimum":1,"maximum":604800},"extra":{},
                       "token":{"type":"string","readOnly":true}}}});
     schemas["StorageOperation"] = json!({"type":"object","required":["source","target","operation"],
         "properties":{"operation":{"enum":["copy","move"]},"source":{"type":"string"},

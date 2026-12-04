@@ -337,7 +337,7 @@ fn entry(run: &Run) -> Value {
 #[derive(Default, Deserialize)]
 #[serde(default)]
 pub struct ImportReport {
-    history: Vec<ReportEntry>,
+    history: Option<Vec<ReportEntry>>,
 }
 
 #[derive(Default, Deserialize)]
@@ -349,10 +349,10 @@ struct ReportEntry {
     exit_reason: String,
     exit_code: Option<i32>,
     restart_count: u32,
-    log: Vec<[String; 2]>,
-    prelude: Vec<String>,
-    matches: Vec<String>,
-    lines: std::collections::BTreeMap<String, u64>,
+    log: Option<Vec<[String; 2]>>,
+    prelude: Option<Vec<String>>,
+    matches: Option<Vec<String>>,
+    lines: Option<std::collections::BTreeMap<String, u64>>,
     progress: Option<WireProgress>,
     resources: Option<WireResources>,
 }
@@ -392,6 +392,7 @@ impl ImportReport {
     pub fn history(self) -> Result<Vec<Run>, Error> {
         use engine::sanitize;
         self.history
+            .unwrap_or_default()
             .into_iter()
             .take(32)
             .map(|item| {
@@ -409,6 +410,7 @@ impl ImportReport {
                     restart_count: item.restart_count,
                     log: item
                         .log
+                        .unwrap_or_default()
                         .into_iter()
                         .take(500)
                         .map(|[stamp, line]| {
@@ -420,18 +422,21 @@ impl ImportReport {
                         .collect(),
                     prelude: item
                         .prelude
+                        .unwrap_or_default()
                         .into_iter()
                         .take(32)
                         .map(|line| sanitize(&line))
                         .collect(),
                     matches: item
                         .matches
+                        .unwrap_or_default()
                         .into_iter()
                         .take(32)
                         .map(|line| sanitize(&line))
                         .collect(),
                     lines: item
                         .lines
+                        .unwrap_or_default()
                         .into_iter()
                         .take(32)
                         .map(|(line, count)| (sanitize(&line), count))

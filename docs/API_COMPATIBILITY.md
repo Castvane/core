@@ -15,11 +15,11 @@ All JSON successes use `application/json`. Clients send `Authorization: Bearer <
 | POST `/api/login` | Local JSON with string `username` and `password`, or an Auth0 access bearer when federation is enabled | 200 object with string `access_token` and `refresh_token` | 403 invalid credentials or malformed request, 429 rate limited with `Retry-After`, 503 if Auth0 keys are unavailable |
 | GET `/api/login/refresh` | Refresh bearer, no body | 200 object with string `access_token`, no refresh field | 401 invalid or expired bearer, 403 missing token or access token used as refresh |
 | GET `/api/v3/config` | Access bearer or explicitly permitted legacy bypass | 200 configuration envelope | 401 invalid or expired bearer, 403 absent credentials or policy failure |
-| PUT `/api/v3/config` | Same auth, writable API, partial JSON configuration with integer `version` 1, 2 or 3 | 200 JSON string `"OK"` | 400 invalid syntax, field type or schema version. 409 validation map. 405 in read-only mode |
+| PUT `/api/v3/config` | Same auth, writable API, partial JSON configuration with integer `version` 1, 2 or 3 | 200 JSON string `"OK"` | 400 invalid syntax, field type or schema version. 409 validation map. 404 in read-only mode. 413 above the JSON request limit |
 | GET `/api/v3/config/reload` | Same auth, writable API | 200 JSON string `"OK"` | 404 in read-only mode, 409 if the listener cannot bind. Applies reloadable state and updates `loaded_at` |
 | GET `/api/swagger/index.html`, `/api/swagger/doc.json` | Access bearer or legacy bypass | 200 HTML landing page or OpenAPI 3.1 JSON | Same auth policy as configuration. Rust additionally redirects `/api/swagger` and `/api/swagger/` to the index |
 
-General failures are objects with integer `code`, string `message` and a `details` array of strings (empty when no public detail is available). Examples include `403 Forbidden` with `["access denied"]`, `["invalid username or password"]`, or `["invalid token"]`. Malformed input details are intentionally generic and do not echo the submitted JSON. Configuration conflicts have the separate legacy object-of-string-arrays shape, keyed by dotted configuration field. Rust adds `X-Request-ID`, `Cache-Control: no-store` and `X-Content-Type-Options: nosniff`. Overloaded or timed-out requests have 503 or 408 envelopes.
+General failures are objects with integer `code`, string `message` and a `details` array of strings (empty when no public detail is available). Examples include `403 Forbidden` with `["access denied"]`, `["invalid username or password"]`, or `["invalid token"]`. Malformed input details are intentionally generic and do not echo the submitted JSON. Configuration conflicts have the separate legacy object-of-string-arrays shape, keyed by dotted configuration field. Process and configuration JSON bodies are capped at 128 KiB and return a 413 envelope above that limit. Rust adds `X-Request-ID`, `Cache-Control: no-store` and `X-Content-Type-Options: nosniff`. Overloaded or timed-out requests have 503 or 408 envelopes.
 
 ### Discovery and tokens
 
@@ -66,7 +66,7 @@ GET returns `created_at`, `updated_at`, `loaded_at` RFC 3339 strings, a `config`
 | `rtmp`, `srt`, `ffmpeg`, `playout` | FFmpeg and FFprobe selection, RTMP/RTMPS, SRT, process settings and secrets are active. Live playout requires the reference FFmpeg extension and returns 501 for an enabled known input |
 | `debug`, `metrics`, `sessions`, `service`, `router`, `resources`, `cluster` | Metrics, viewer sessions and node resource controls are active. Legacy Go profiler, external service, bundled UI serving and Raft settings have no runtime equivalent |
 
-Omitted fields are preserved. JSON null on scalar and nested struct fields leaves the value unchanged. Null clears array fields to null, while `[]` stores an empty array. Map values are merged and unknown struct members are ignored. The default route map is empty. Null clears a map. Empty credential fields on a GET are redactions. A blank API password on PUT preserves the current hash. TLS, RTMP, SRT, service and S3 credentials are redacted at the HTTP boundary. Environment secrets do not appear in the override list as values.
+Omitted fields are preserved. JSON null on scalar and nested struct fields leaves the value unchanged. A null array clears the stored value. GET renders cleared arrays as `[]`, with the Auth0 tenant list retaining its nullable representation. Map values are merged and unknown struct members are ignored. The default route map is empty. Null clears a map. Empty credential fields on a GET are redactions. A blank API password on PUT preserves the current hash. TLS, RTMP, SRT, service and S3 credentials are redacted at the HTTP boundary. Environment secrets do not appear in the override list as values.
 
 Schema 1 uses the RTMP listener as the TLS address when TLS is enabled. Migration sets the plain RTMP port to one less than the TLS port. Schema 1 and 2 use a disk cache extension array, migrated to `storage.disk.cache.types.allow`. Schema 3 uses `types.allow` and `types.block`.
 
@@ -116,6 +116,12 @@ The session APIs retain the exact collector keys supplied by the client, includi
 
 Storage writes on the v3 file route return a path-only `Content-Location`. The Go reference includes the request query string. Castvane omits it so request parameters are never echoed in the response header. The API supports single-part and bounded multipart byte ranges. The pinned Go server returns 501 for multipart ranges.
 
+## Process and configuration request variants
+
+Core keeps its original configuration creation time and updates the revision timestamps on commits or reloads. Read-only mode returns the legacy 404 envelope for configuration writes, reloads, process validation and probes, and process mutations. Discovery, status, and history reads remain available.
+
+A null process command reason is equivalent to omission. Report import accepts null or omitted history as an empty replacement. Null optional log collections are treated as empty. Report filters use inclusive creation and exit bounds when both timestamps are provided. Delegated process moves enforce write permission on the source and destination named zones.
+
 ## Metrics
 
 The authenticated `GET /api/v3/metrics` catalog lists available metric families and their label names. `POST /api/v3/metrics` accepts metric names or name globs and optional label filters. Label values use regular expressions, with glob support for patterns such as `*`. An absent or null label map applies no filters. An absent, null, or empty metric list returns an empty current result. The response includes the configured sampling and retention durations and emits `[unix_seconds, value]` pairs with values rounded to three decimal places. REST uses null for an unlabelled series. GraphQL uses an empty object.
@@ -130,11 +136,11 @@ Run all four suites against locally built binaries in temporary environments. Su
 bash scripts/test-differential.sh /path/to/pinned/go/core target/release/restreamer-core
 ```
 
-The follow-up suite passed 75 checks across discovery, configuration, process control, storage, IAM, zones, event stream negotiation and the process-state metric descriptor.
+The standalone suite passed 129 comparisons against the pinned Go build, including 28 discovery, authentication and configuration checks, 32 process checks, 39 media checks and 30 operations checks. The separate read-only run passed 11 comparisons. The suite also verifies the intentional GraphQL JSON transport difference.
 
 Run `python3 scripts/test-cluster.py /path/to/castvane --go-reference /path/to/pinned/go/core` to compare empty KV and lock lists, empty relocation requests and unauthenticated lock access. The fixture also checks the intentional snapshot format difference and exercises nonempty records and relocation on Castvane's isolated four-node cluster.
 
-Run the same differential harness with `CASTVANE_DIFF_MEDIAMTX=/path/to/mediamtx` to compare enabled idle RTMP and SRT listener contracts on loopback. The disabled-listener checks run in the default invocation.
+Run the same differential harness with `CASTVANE_DIFF_MEDIAMTX=/path/to/mediamtx` to compare enabled idle RTMP and SRT listener contracts on loopback. The disabled-listener checks run in the default invocation. Use `CASTVANE_DIFF_READ_ONLY=true` to compare read-only configuration, probe, metadata and process responses.
 
 ## Phase 6 documentation and GraphQL
 

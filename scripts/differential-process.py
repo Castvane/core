@@ -29,6 +29,8 @@ def snapshot(origin, username, password, identifier):
             if response.status != expected:
                 # Avoid dumping credentials or process configurations into diagnostic logs.
                 raise RuntimeError(f"{method} {path} returned {response.status}, expected {expected}")
+            if response.headers.get_content_type() != "application/json":
+                raise RuntimeError(f"{method} {path} did not return JSON")
             return json.load(response)
 
     token = request("/login", "POST", {"username": username, "password": password})["access_token"]
@@ -49,7 +51,8 @@ def snapshot(origin, username, password, identifier):
         checked["conflict"] = request("/v3/process", "POST", cfg, 409)["code"]
         checked["config"] = request(key + "/config")
         checked["initial report"] = request(key + "/report")
-        checked["initial state"] = {k: request(key + "/state")[k] for k in ("order", "exec", "command", "pid")}
+        state = request(key + "/state")
+        checked["initial state"] = {k: state[k] for k in ("order", "exec", "command", "pid")}
         checked["filtered list"] = [sorted(r) for r in request(f"/v3/process?id={identifier}&filter=config")]
         checked["detail"] = sorted(request(key + "?filter=state"))
         checked["metadata empty"] = request(key + "/metadata")
@@ -58,6 +61,9 @@ def snapshot(origin, username, password, identifier):
         checked["metadata read"] = request(key + "/metadata/probe")
         checked["metadata all"] = request(key + "/metadata")
         checked["update"] = request(key, "PUT", {"reference": "updated"})
+        checked["null process scalars"] = request(key, "PUT", {"reference": None, "limits": None})
+        checked["unknown process domain"] = sorted(request(key + "/config?domain=unused", expected=404))
+        checked["invalid report timestamp"] = sorted(request(key + "/report?created_at=bad", expected=400))
         for label, probed in (
             ("instance probe", request(key + "/probe")),
             ("config probe", request("/v3/process/probe", "POST", cfg)),
@@ -76,8 +82,20 @@ def snapshot(origin, username, password, identifier):
         else:
             raise RuntimeError("Expected finite local FFmpeg process to finish")
         checked["stop"] = request(key + "/command", "PUT", {"command": "stop"})
+        checked["null command reason"] = request(key + "/command", "PUT", {"command": "stop", "reason": None})
         checked["history search"] = [r["exit_state"] for r in request(f"/v3/report/process?idpattern={identifier}")]
-        checked["report import"] = request(key + "/report", "PUT", {"history": []})
+        checked["report import"] = request(key + "/report", "PUT", {"history": [{
+            "created_at": 123, "exited_at": 125, "exit_state": "finished",
+            "log": None, "prelude": None, "matches": None, "lines": None,
+        }]})
+        filtered = request(key + "/report?created_at=123&exited_at=125")
+        checked["filtered report"] = [
+            {field: entry[field] for field in ("created_at", "exited_at", "exit_state")}
+            for entry in filtered["history"]
+        ]
+        checked["missing filtered report"] = sorted(request(key + "/report?created_at=122", expected=404))
+        checked["null report history"] = request(key + "/report", "PUT", {"history": None})
+        checked["cleared report history"] = request(key + "/report")["history"]
     finally:
         checked["delete"] = request(key, "DELETE")
     checked["deleted"] = request(key + "/config", expected=404)["code"]

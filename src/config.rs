@@ -540,6 +540,29 @@ pub fn defaults() -> Result<Value, serde_json::Error> {
     serde_json::from_str(include_str!("config-defaults.json"))
 }
 
+/// Match the legacy GET representation without changing persisted configuration.
+pub(crate) fn normalize_response_arrays(document: &mut Value) -> Result<(), serde_json::Error> {
+    fn normalize(value: &mut Value, shape: &Value) {
+        match (value, shape) {
+            (value @ Value::Null, Value::Array(_)) => *value = Value::Array(Vec::new()),
+            (Value::Object(fields), Value::Object(shape)) => {
+                for (name, field) in fields {
+                    // Legacy clones the Auth0 tenant list separately, preserving null.
+                    if name != "tenants"
+                        && let Some(expected) = shape.get(name)
+                    {
+                        normalize(field, expected);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    normalize(document, &defaults()?);
+    Ok(())
+}
+
 pub fn address(value: &str) -> Result<SocketAddr, std::net::AddrParseError> {
     if value.starts_with(':') {
         return format!("0.0.0.0{value}").parse();

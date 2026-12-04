@@ -300,7 +300,7 @@ async fn partial_updates_are_atomic_and_configuration_survives_restart() {
     let a = server.request(
         "PUT",
         "/api/v3/config",
-        Some(json!({"version":2,"log":{"max_lines":200}})),
+        Some(json!({"version":2,"log":{"max_lines":200,"topics":null}})),
         None,
     );
     let b = server.request(
@@ -377,6 +377,7 @@ async fn partial_updates_are_atomic_and_configuration_survives_restart() {
     assert_eq!(stored["name"], "persisted");
     assert_eq!(stored["log"]["level"], "debug");
     assert_eq!(stored["log"]["max_lines"], 200);
+    assert_eq!(stored["log"]["topics"], json!([]));
     assert_eq!(stored["playout"]["max_port"], 4444);
     assert_eq!(stored["rtmp"]["address_tls"], ":1936");
     assert_eq!(
@@ -481,7 +482,7 @@ async fn legacy_localhost_bypass_read_only_network_and_login_throttling() {
             .request("PUT", "/api/v3/config", Some(json!({"version":3})), None)
             .await
             .0,
-        405
+        404
     );
     assert_eq!(
         server

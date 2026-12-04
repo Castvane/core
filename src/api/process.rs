@@ -145,8 +145,7 @@ fn query(args: QueryArgs) -> Result<Params, ApiError> {
 }
 
 fn body<T>(data: Result<Json<T>, JsonRejection>) -> Result<T, ApiError> {
-    data.map(|Json(body)| body)
-        .map_err(|_| ApiError::bad_request("invalid JSON"))
+    Ok(data?.0)
 }
 
 fn serialize(value: impl serde::Serialize) -> Response {
@@ -228,6 +227,17 @@ fn write_config(
         {
             return Err(Error::Forbidden("access denied"));
         }
+        if let Some(previous) = prior {
+            let source = crate::zone::canonical(&previous.zone);
+            let changed =
+                config.domain != previous.domain || crate::zone::canonical(&config.zone) != source;
+            if changed
+                && source != crate::zone::DEFAULT
+                && !actor.allows(&previous.domain, "zone", source, "write")
+            {
+                return Err(Error::Forbidden("access denied"));
+            }
+        }
         config.owner = prior.map_or_else(|| caller.0.clone(), |config| config.owner.clone());
     }
     config.scoped = !actor.administrator() || prior.is_some_and(|config| config.scoped);
@@ -248,7 +258,7 @@ async fn delete(State(app): State<Arc<App>>, Path(id): Path<String>, args: Query
 struct Command {
     command: String,
     #[serde(default)]
-    reason: String,
+    reason: Option<String>,
 }
 
 async fn command(
@@ -270,7 +280,11 @@ async fn command(
         }
     };
     app.processes
-        .command(query(args)?.key(id), command, request.reason)
+        .command(
+            query(args)?.key(id),
+            command,
+            request.reason.unwrap_or_default(),
+        )
         .await?;
     ok()
 }

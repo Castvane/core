@@ -2,6 +2,7 @@ use std::collections::BTreeMap;
 
 use axum::{
     Json,
+    extract::rejection::JsonRejection,
     http::{HeaderValue, StatusCode, header},
     response::{IntoResponse, Response},
 };
@@ -13,6 +14,16 @@ pub enum ApiError {
     Validation(BTreeMap<&'static str, Vec<&'static str>>),
     Internal(&'static str),
     Throttled,
+}
+
+impl From<JsonRejection> for ApiError {
+    fn from(error: JsonRejection) -> Self {
+        if error.status() == StatusCode::PAYLOAD_TOO_LARGE {
+            Self::Http(StatusCode::PAYLOAD_TOO_LARGE, "JSON request is too large")
+        } else {
+            Self::bad_request("invalid JSON")
+        }
+    }
 }
 
 #[derive(Serialize)]

@@ -51,6 +51,8 @@ The API and IAM follow-up matched seven additional pinned-Go checks for delegate
 
 The next API and IAM verification matched all 140 explicit v3 path and method declarations in the pinned Go router against the served OpenAPI document. The standalone differential suite passed 82 checks. The four-node fixture verified shared IAM routes, delegated account changes, a follower rejecting revoked access and refresh tokens, stored diagnostics, and FFmpeg progress forwarded from a worker. OpenAPI reference validation and managed viewer-token policy checks run in the Rust suite. See the [API compatibility matrix](API_COMPATIBILITY.md) for wire and feature differences.
 
+The v3 wire-contract audit reached 129 standalone comparisons and 11 read-only comparisons against the pinned build. It verifies configuration patches across schema versions, nullable process command and report data, filtered reports, and disabled write and probe routes. The Rust suite also checks delegated source-zone permissions. Known transport, feature and response differences are recorded in the [compatibility matrix](API_COMPATIBILITY.md).
+
 ## Candidate artifacts
 
 Linux AMD64 and ARM64 native binaries and Core-only container archives were built from `04da01a`. Both candidate jobs passed native HTTP/SIGTERM smoke and the bundled Docker smoke. The bundled test used Ubuntu package `ffmpeg 7:6.1.1-3ubuntu5` on both architectures, checked FFprobe and RTMP/SRT protocol support, and generated H.264 with libx264. The exported images use the read-only root and non-root service profile. [Candidate build and downloads](https://github.com/Castvane/core/actions/runs/45904803421)
@@ -89,7 +91,8 @@ Developer and operator commands are in the [deployment guide](DEPLOYMENT.md). Do
 - [x] Build native candidates for Linux AMD64, Linux ARM64 and Windows AMD64 and Docker candidates for Linux AMD64 and ARM64. Verify their checksums and attestations.
 - [x] Exercise backup and independently authored migration fixtures, including a store created by the pinned Go executable.
 - [x] Exercise pinned UI discovery/login/refresh with existing bundles and retain exact blockers.
-- [ ] Verify remaining legacy wire differences and first-party UI integration against the documented discovery and capability contract.
+- [x] Audit the known legacy v3 wire differences and record tested contracts and intentional deviations.
+- [ ] Verify first-party UI integration against the documented discovery and capability contract.
 - [ ] Complete Phase 5 membership administration, distributed certificate management and cross-node workflow parity.
 - [ ] Verify Auth0 federation against a live tenant. Close the roadmap gaps for error-frame encoding and extended media telemetry. Verify MediaMTX encrypted SRT interoperability with the published Linux production FFmpeg image. Native Windows encrypted SRT playback is unsupported and outside release acceptance.
 - [ ] Validate the 24-hour and 72-hour workloads, real-provider S3, physical GPU and multi-host deployment on representative infrastructure.

@@ -330,9 +330,122 @@ async fn api_contract_authorization_metadata_reports_and_filters() {
         )
         .await;
     server
+        .expect(
+            200,
+            "PUT",
+            &format!("{details}/command"),
+            Some(json!({"command":"stop","reason":null})),
+        )
+        .await;
+    server
+        .expect(
+            200,
+            "PUT",
+            &format!("{details}/report"),
+            Some(json!({"history":null})),
+        )
+        .await;
+    assert_eq!(
+        server
+            .expect(200, "GET", &format!("{details}/report"), None)
+            .await["history"],
+        json!([])
+    );
+    assert_eq!(
+        server
+            .expect(
+                413,
+                "PUT",
+                details,
+                Some(json!({"reference":"x".repeat(132_000)}))
+            )
+            .await["code"],
+        413
+    );
+    server
         .expect(200, "DELETE", &format!("{details}?purge=false"), None)
         .await;
     server.expect(404, "GET", details, None).await;
+    server.state.close().await;
+}
+
+#[tokio::test]
+async fn moving_a_managed_process_requires_write_access_to_its_source_zone() {
+    let dir = TempDir::new().unwrap();
+    let password = "zone-fixture-password-42";
+    let mut server = Server::open(
+        &dir,
+        &[
+            ("CORE_API_AUTH_PASSWORD", password),
+            ("CORE_FFMPEG_ACCESS_INPUT_ALLOW", r"^https://example\.test/"),
+            (
+                "CORE_FFMPEG_ACCESS_OUTPUT_ALLOW",
+                r"^https://example\.test/",
+            ),
+        ],
+    )
+    .await;
+    let root = server
+        .expect(
+            200,
+            "POST",
+            "/api/login",
+            Some(json!({"username":"admin","password":password})),
+        )
+        .await;
+    let administrator = root["access_token"].as_str().unwrap().to_owned();
+    server.token = Some(administrator.clone());
+    for zone in ["source", "target"] {
+        server
+            .expect(200, "POST", "/api/v3/zone", Some(json!({"id":zone})))
+            .await;
+    }
+    server
+        .expect(
+            200,
+            "POST",
+            "/api/v3/process",
+            Some(json!({
+                "id":"movable","domain":"tenant","zone":"source","autostart":false,
+                "input":[{"id":"input","address":"https://example.test/fixture.ts"}],
+                "output":[{"id":"output","address":"https://example.test/output.ts"}]
+            })),
+        )
+        .await;
+    server.expect(200, "POST", "/api/v3/iam/user", Some(json!({
+        "name":"editor","auth":{"api":{"userpass":password}},"policies":[
+            {"domain":"tenant","types":["process"],"resource":"movable","actions":["write"]},
+            {"domain":"tenant","types":["zone"],"resource":"target","actions":["write"]}
+        ]
+    }))).await;
+    server.token = None;
+    let member = server
+        .expect(
+            200,
+            "POST",
+            "/api/login",
+            Some(json!({"username":"editor","password":password})),
+        )
+        .await;
+    server.token = Some(member["access_token"].as_str().unwrap().into());
+    server
+        .expect(
+            403,
+            "PUT",
+            "/api/v3/process/movable?domain=tenant",
+            Some(json!({"zone":"target"})),
+        )
+        .await;
+    server.token = Some(administrator);
+    let config = server
+        .expect(
+            200,
+            "GET",
+            "/api/v3/process/movable/config?domain=tenant",
+            None,
+        )
+        .await;
+    assert_eq!(config["zone"], "source");
     server.state.close().await;
 }
 

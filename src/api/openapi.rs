@@ -45,7 +45,7 @@ pub async fn document() -> Json<Value> {
             "/api/login/refresh":{"get":{"summary":"Issue an access token using a refresh token","security":[{"bearer":[]}],"responses":{"200":tokens(false),"401":error(),"403":error()}}},
             "/api/v3/config":{
                 "get":{"summary":"Read effective configuration","security":[{"bearer":[]}],"responses":{"200":{"description":"Configuration and timestamps","content":{"application/json":{"schema":{"type":"object","required":["config","created_at","updated_at","loaded_at","overrides"]}}}},"401":error(),"403":error()}},
-                "put":{"summary":"Update a partial configuration","security":[{"bearer":[]}],"requestBody":{"required":true,"content":{"application/json":{"schema":{"type":"object","required":["version"],"properties":{"version":{"enum":[1,2,3]}}}}}},"responses":{"200":ok(),"400":error(),"401":error(),"403":error(),"405":error(),"409":{"description":"Configuration errors keyed by field","content":{"application/json":{"schema":{"type":"object","additionalProperties":{"type":"array","items":{"type":"string"}}}}}}}}
+                "put":{"summary":"Update a partial configuration","security":[{"bearer":[]}],"requestBody":{"required":true,"content":{"application/json":{"schema":{"type":"object","required":["version"],"properties":{"version":{"enum":[1,2,3]}}}}}},"responses":{"200":ok(),"400":error(),"401":error(),"403":error(),"404":error(),"413":error(),"409":{"description":"Configuration errors keyed by field","content":{"application/json":{"schema":{"type":"object","additionalProperties":{"type":"array","items":{"type":"string"}}}}}}}}
             },
             "/api/v3/config/reload":{"get":{"summary":"Reload configuration","security":[{"bearer":[]}],"responses":{"200":ok(),"401":error(),"403":error(),"404":error()}}}
         },
@@ -321,6 +321,7 @@ fn process_paths(spec: &mut Value) {
         });
         if !request.is_empty() {
             operation["requestBody"] = json!({"required":true,"content":schema_content(request)});
+            operation["responses"]["413"] = error();
         }
         if path == "/process" && method == "get" {
             operation["responses"]["413"] = error();
@@ -349,7 +350,7 @@ fn process_paths(spec: &mut Value) {
         "log_patterns":{"type":["array","null"],"items":{"type":"string"}}
     }});
     schemas["ProcessCommand"] = json!({"type":"object","required":["command"],"properties":{
-        "command":{"enum":["start","stop","reload","restart"]},"reason":{"type":"string"}
+        "command":{"enum":["start","stop","reload","restart"]},"reason":{"type":["string","null"]}
     }});
     schemas["ProcessState"] = json!({"type":"object","required":["order","exec","progress","resources"],"properties":{
         "order":{"enum":["start","stop"]},"exec":{"enum":["finished","starting","running","finishing","failed","killed"]},
@@ -378,7 +379,8 @@ fn process_paths(spec: &mut Value) {
         "history":{"type":"array","items":{"type":"object"}}
     }});
     schemas["ReportImport"] = json!({"type":"object","properties":{
-        "history":{"type":"array","items":{"type":"object"}}
+        "history":{"type":["array","null"],"items":{"type":"object"},
+            "description":"Omission, null, and an empty array clear stored history."}
     }});
     schemas["Process"] = json!({"type":"object","required":["id","type"],"properties":{
         "id":{"type":"string"},"domain":{"type":"string"},"type":{"const":"ffmpeg"},

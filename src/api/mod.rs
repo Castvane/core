@@ -423,6 +423,15 @@ async fn authorize(
     {
         return Err(ApiError::forbidden("access denied"));
     }
+    if write && settings.api.read_only {
+        return Err(
+            if reload || path == "/api/v3/config" || process_route || cluster_probe {
+                ApiError::not_found()
+            } else {
+                ApiError::Http(StatusCode::METHOD_NOT_ALLOWED, "Method Not Allowed")
+            },
+        );
+    }
     if app.cluster.is_some()
         && write
         && (path == "/api/v3/process" || path.starts_with("/api/v3/process/"))
@@ -434,13 +443,6 @@ async fn authorize(
             StatusCode::CONFLICT,
             "use the cluster process API to change desired state",
         ));
-    }
-    if write && settings.api.read_only {
-        return Err(if reload || process_route || cluster_probe {
-            ApiError::not_found()
-        } else {
-            ApiError::Http(StatusCode::METHOD_NOT_ALLOWED, "Method Not Allowed")
-        });
     }
     if reload && request.method() == Method::HEAD {
         return Err(ApiError::Http(
@@ -821,6 +823,7 @@ fn issue(
 async fn get_config(State(app): State<Arc<App>>) -> Result<Response, ApiError> {
     let record = app.store.read().await?;
     let mut config = app.effective(&record)?;
+    config::normalize_response_arrays(&mut config)?;
     config::redact(&mut config);
     config["created_at"] = Value::String(record.created_at.clone());
     let loaded_at = app.loaded_at.read().await;
@@ -839,7 +842,7 @@ async fn set_config(
     axum::Extension(actor): axum::Extension<Identity>,
     body: Result<Json<Value>, JsonRejection>,
 ) -> Result<Json<&'static str>, ApiError> {
-    let Json(patch) = body.map_err(|_| ApiError::bad_request("invalid JSON"))?;
+    let Json(patch) = body?;
     let patch = config::migrate_patch(patch)
         .ok_or_else(|| ApiError::bad_request("invalid config version"))?;
     let mut tx = app.store.write().await?;

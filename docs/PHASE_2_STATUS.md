@@ -78,6 +78,8 @@ Placeholders include `{processid}`, `{domain}`, `{reference}`, `{inputid}`, `{ou
 - The [browser regression results](UI_REGRESSION.md) distinguish sign-in and refresh from the version-gated dashboard. Use the process HTTP tests to verify backend behavior independently.
 - `/skills` includes the observed FFprobe version when the configured executable reports a parseable version. Standard builds lack the extended per-stream progress fields.
 
+Report imports accept nullable history and optional log collections. Command reasons may be omitted or null. Managed process updates check permission to leave a named source zone as well as permission to use a named destination.
+
 ## Verification and performance
 
 To repeat the API progress check with a patched Castvane FFmpeg executable, set its absolute path. The same test runs against a deterministic executable fixture when the variable is absent.

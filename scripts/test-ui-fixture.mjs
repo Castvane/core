@@ -137,11 +137,26 @@ try {
     let nextId = 0;
     const pending = new Map();
     socket.addEventListener('message', ({ data }) => {
-        const reply = JSON.parse(data);
-        pending.get(reply.id)?.(reply);
+        if (typeof data !== 'string') return;
+        let reply;
+        try {
+            reply = JSON.parse(data);
+        } catch {
+            return;
+        }
+        if (!reply || typeof reply !== 'object') return;
+        if (Number.isSafeInteger(reply.id) && reply.id > 0) {
+            const command = pending.get(reply.id);
+            if (!command) return;
+            clearTimeout(command.timer);
+            pending.delete(reply.id);
+            if (reply.error) command.reject(new Error(`Chromium command failed: ${command.method}`));
+            else command.resolve(reply.result);
+            return;
+        }
         if (diagnostics.length < 32 && (reply.method === 'Network.loadingFailed'
             || reply.method === 'Runtime.exceptionThrown')) {
-            diagnostics.push(reply.params.errorText || reply.params.exceptionDetails?.text || reply.method);
+            diagnostics.push(reply.method);
         }
     });
     const call = (method, params = {}) => new Promise((ok, reject) => {
@@ -150,12 +165,7 @@ try {
             pending.delete(id);
             reject(new Error(`Chromium command timed out: ${method}`));
         }, 5000);
-        pending.set(id, ({ result, error }) => {
-            clearTimeout(timer);
-            pending.delete(id);
-            if (error) reject(new Error(`Chromium command failed: ${method}`));
-            else ok(result);
-        });
+        pending.set(id, { method, timer, reject, resolve: ok });
         socket.send(JSON.stringify({ id, method, params }));
     });
     const evaluate = async expression => {
@@ -165,7 +175,7 @@ try {
     await call('Network.enable');
     await call('Runtime.enable');
     const navigation = await call('Page.navigate', { url: origin + '/' });
-    if (navigation.errorText) diagnostics.push(navigation.errorText);
+    if (navigation.errorText) diagnostics.push('Page navigation failed');
     const requested = (method, path, status) => requests.some(row => (
         row.method === method && row.path === path && row.status === status
     ));
@@ -176,7 +186,7 @@ try {
     let login = false;
     let refresh = false;
     let versionGate = false;
-    let passwordInputRetainsValue = null;
+    let loginFieldCheck = 'not-run';
     if (form) {
         const submit = async secret => {
             for (const [selector, value] of [
@@ -191,7 +201,8 @@ try {
                 })()`);
                 await call('Input.insertText', { text: value });
             }
-            passwordInputRetainsValue = await evaluate("Boolean(document.querySelector('input[type=password]')?.value)");
+            const filled = await evaluate("Boolean(document.querySelector('input[type=password]')?.value)");
+            loginFieldCheck = filled ? 'filled' : 'empty';
             return evaluate(`(() => {
                 const form = document.querySelector('input[type=password]')?.closest('form');
                 const button = document.querySelector('[name=login_local]') || form?.querySelector('button[type=submit]');
@@ -218,8 +229,8 @@ try {
     console.log(JSON.stringify({
         revision: revision.trim(),
         discovery: Boolean(discovery), loginForm: Boolean(form),
-        rejectsInvalidPassword: requested('POST', '/api/login', 403),
-        login, refresh, versionGate, passwordInputRetainsValue,
+        invalidLoginRejected: requested('POST', '/api/login', 403),
+        login, refresh, versionGate, loginFieldCheck,
         dashboardConfig: requested('GET', '/api/v3/config', 200), requests, diagnostics,
     }, null, 2));
     if (!discovery || !login) process.exitCode = 1;

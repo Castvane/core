@@ -58,8 +58,10 @@ def exercise(binary, work):
         do_POST = relay
 
     server_tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    server_tls.minimum_version = ssl.TLSVersion.TLSv1_2
     server_tls.load_cert_chain(cert, key)
     client_tls = ssl.create_default_context(cafile=str(cert))
+    client_tls.minimum_version = ssl.TLSVersion.TLSv1_2
     password = "reverse-proxy-fixture-password"
     settings = {
         "CORE_BIND_ADDR": f"127.0.0.1:{port}",

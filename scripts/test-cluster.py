@@ -470,6 +470,7 @@ def verify_transport_rotation(nodes, elected, links, root):
         target = eventually(elected, "leader unavailable for TLS check")
         peer = next(node for node in nodes.values() if node.id != target.id)
         context = ssl.create_default_context(cafile=str(overlap))
+        context.minimum_version = ssl.TLSVersion.TLSv1_3
         context.load_cert_chain(root_for_peer / f"{peer.id}.pem", root_for_peer / f"{peer.id}.key")
         conn = HTTPSConnection("127.0.0.1", links[peer.id, target.id].port, timeout=4, context=context)
         try:
@@ -748,6 +749,7 @@ def exercise(binary, root, upgrade_from=None, go_reference=None):
         eventually(control_readiness, "control-only voter incorrectly requires FFmpeg")
 
         context = ssl.create_default_context(cafile=str(root / "ca.pem"))
+        context.minimum_version = ssl.TLSVersion.TLSv1_3
         try:
             with socket.create_connection(("127.0.0.1", raft_ports[0]), timeout=3) as raw:
                 with context.wrap_socket(raw, server_hostname="127.0.0.1") as peer:

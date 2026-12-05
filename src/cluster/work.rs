@@ -24,6 +24,7 @@ use super::{
         Observation, Requirements,
     },
     network::Network,
+    references::{Projection, project},
 };
 
 #[derive(Default)]
@@ -71,6 +72,7 @@ struct Deployment {
     key: Key,
     epoch: u64,
     config: Value,
+    bindings: BTreeMap<String, u64>,
 }
 
 pub type SharedTelemetry = Arc<tokio::sync::RwLock<Option<Telemetry>>>;
@@ -115,17 +117,26 @@ impl Cluster {
                         let mut targets = BTreeMap::new();
                         let mut deadlines = BTreeMap::new();
                         if now.abs_diff(high_water) <= 500 {
-                            for (id, job) in jobs(&state) {
+                            let jobs: BTreeMap<_,_> = jobs(&state).collect();
+                            for (id, job) in &jobs {
                                 if !job.desired { continue; }
                                 if let Some(assignment) = &job.assignment
                                     && assignment.node == node.id
-                                    && state.leased_placement_allows(&id, &job, node.id, high_water)
-                                    && let Some(remaining) = assignment.expires_ms.checked_sub(high_water.saturating_add(1500))
+                                    && state.leased_placement_allows(id, job, node.id, high_water)
+                                    && let Some(projection) = project(&state, &jobs, id, job, high_water)
+                                    && let Some(remaining) = projection.expires_ms.checked_sub(high_water.saturating_add(1500))
                                     && (200..=30_000).contains(&remaining)
                                 {
+                                    // Fence the old instance before publishing a changed reference.
+                                    if active.get(id).is_some_and(|previous| {
+                                        (!previous.bindings.is_empty() || !projection.bindings.is_empty())
+                                            && (previous.bindings != projection.bindings || previous.config != projection.config)
+                                    }) {
+                                        continue;
+                                    }
                                     let domain = job.config["domain"].as_str().unwrap_or_default().to_owned();
                                     deadlines.insert((domain,id.clone()),(Instant::now() + Duration::from_millis(remaining),assignment.epoch));
-                                    targets.insert(id,job);
+                                    targets.insert(id.clone(),(assignment.epoch, projection));
                                 }
                             }
                         }
@@ -447,7 +458,7 @@ async fn reconcile(
     engine: &Arc<Engine>,
     gate: &Gate,
     active: &mut BTreeMap<String, Deployment>,
-    targets: BTreeMap<String, Job>,
+    targets: BTreeMap<String, (u64, Projection)>,
 ) {
     let stale: Vec<_> = active
         .keys()
@@ -461,25 +472,18 @@ async fn reconcile(
             active.remove(&name);
         }
     }
-    for (id, job) in targets
+    for (id, (epoch, projection)) in targets
         .into_iter()
-        .filter(|(id, job)| {
-            active.get(id).is_none_or(|item| {
-                item.config != job.config
-                    || job
-                        .assignment
-                        .as_ref()
-                        .is_some_and(|assignment| assignment.epoch != item.epoch)
-            })
+        .filter(|(id, (epoch, projection))| {
+            active
+                .get(id)
+                .is_none_or(|item| item.config != projection.config || *epoch != item.epoch)
         })
         .collect::<Vec<_>>()
         .into_iter()
         .take(4)
     {
-        let Some(assignment) = &job.assignment else {
-            continue;
-        };
-        let mut config = job.config.clone();
+        let mut config = projection.config.clone();
         config["autostart"] = json!(false);
         let Ok(config) = Configuration::from_patch(None, config, "$cluster", false) else {
             continue;
@@ -514,8 +518,9 @@ async fn reconcile(
                 id,
                 Deployment {
                     key,
-                    epoch: assignment.epoch,
-                    config: job.config,
+                    epoch,
+                    config: projection.config,
+                    bindings: projection.bindings,
                 },
             );
         }

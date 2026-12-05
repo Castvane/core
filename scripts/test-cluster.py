@@ -4,7 +4,9 @@
 import argparse
 from contextlib import ExitStack
 from datetime import datetime
+from functools import partial
 from http.client import HTTPConnection, HTTPSConnection
+from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
 import select
@@ -220,8 +222,8 @@ class Node:
         return self.process.poll() is None and self.call("GET", "/healthy") is True
 
 
-def media_running(node, owner=None):
-    status, value = node.request("GET", "/api/v3/cluster/process/video/state")
+def media_running(node, owner=None, identifier="video"):
+    status, value = node.request("GET", f"/api/v3/cluster/process/{identifier}/state")
     return (status == 200 and value["exec"] == "running"
             and value["progress"]["frame"] > 0
             and (owner is None or value["assignment"]["node"] == owner) and value)
@@ -289,6 +291,89 @@ def verify_gpu_reservations(leader):
     assert preview["eligible_nodes"] == []
     leader.call("DELETE", "/process/reserved-gpu")
     print("GPU session limits reject invalid counts and require a visible device.", flush=True)
+
+
+class FixtureMediaHandler(SimpleHTTPRequestHandler):
+    def log_message(self, _format, *_args):
+        pass
+
+
+def verify_process_references(leader, consumer, root):
+    directory = root / "shared-reference-media"
+    directory.mkdir()
+    # Select a routable interface without sending traffic to an external service.
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as probe:
+        probe.connect(("192.0.2.1", 9))
+        address = probe.getsockname()[0]
+    with ThreadingHTTPServer((address, 0), partial(FixtureMediaHandler, directory=directory)) as media:
+        serve = threading.Thread(target=media.serve_forever, daemon=True)
+        serve.start()
+        try:
+            url = f"http://{address}:{media.server_port}/source.m3u8"
+            source = {
+                "id": "shared-source", "autostart": True, "placement": {"node": 4},
+                "input": [{"id": "video", "address": "testsrc2=size=128x72:rate=25",
+                           "options": ["-re", "-f", "lavfi"]}],
+                "output": [{"id": "hls", "address": str(directory / "source.m3u8"),
+                            "options": ["-threads", "1", "-c:v", "mpeg2video", "-g", "25",
+                                        "-f", "hls", "-hls_time", "1", "-hls_start_number_source",
+                                        "epoch", "-hls_flags", "temp_file+delete_segments"]}],
+                "shared_outputs": {"hls": url},
+            }
+            sink = {
+                "id": "shared-sink", "autostart": True, "placement": {"node": consumer.id},
+                "reconnect": True, "reconnect_delay_seconds": 1, "reconnect_max_retries": 30,
+                "input": [{"id": "linked", "address": "#shared-source:output=hls:source=http"}],
+                "output": [{"id": "decoded", "address": "-", "options": ["-threads", "1", "-f", "null"]}],
+            }
+            leader.call("POST", "/process", sink, expected=400)
+            leader.call("POST", "/process", {**source, "shared_outputs": {"hls": "http://127.0.0.1/feed"}},
+                        expected=400)
+            leader.call("POST", "/process", source)
+            assert leader.call("GET", "/process/shared-source")["shared_outputs"] == {"hls": url}
+            leader.call("POST", "/process", sink)
+            leader.call("PUT", "/process/shared-source", {
+                "input": [{"id": "video", "address": "#shared-sink:output=decoded"}],
+            }, expected=400)
+            assert leader.call("GET", "/process/shared-sink/config")["input"][0]["address"] == sink["input"][0]["address"]
+            state_path = "/api/v3/process/shared-sink/state"
+            before = eventually(lambda: media_running(leader, consumer.id, "shared-sink"),
+                                "cross-node consumer did not decode the producer HLS")
+            status, state = consumer.request("GET", state_path)
+            assert status == 200 and state["pid"] > 0
+            previous_pid = state["pid"]
+
+            leader.call("PUT", "/reallocation", {"id": "shared-source", "node": 3})
+
+            def fenced():
+                status, state = consumer.request("GET", state_path)
+                return status == 404 or (status == 200 and state["pid"] != previous_pid)
+
+            eventually(fenced, "consumer kept running under the previous producer lease")
+            eventually(lambda: media_running(leader, 3, "shared-source"), "producer relocation did not complete")
+            after = eventually(lambda: media_running(leader, consumer.id, "shared-sink"),
+                               "consumer did not reconnect after producer relocation")
+            assert after["assignment"]["epoch"] == before["assignment"]["epoch"]
+            status, state = consumer.request("GET", state_path)
+            assert status == 200 and state["pid"] > 0 and state["pid"] != previous_pid
+            leader.call("PUT", "/process/shared-source/command", {"command": "stop"})
+            eventually(lambda: consumer.request("GET", state_path)[0] == 404,
+                       "consumer did not stop when the producer stopped")
+            leader.call("PUT", "/process/shared-sink/command", {"command": "stop"})
+            for name in ("shared-source", "shared-sink"):
+                eventually(lambda: leader.call("GET", f"/process/{name}")["assignment"] is None,
+                           f"{name} lease was not cleared")
+                leader.call("DELETE", f"/process/{name}")
+            print("Cross-node HLS references decoded and fenced across producer relocation and stop.", flush=True)
+        except AssertionError:
+            for name in ("shared-source", "shared-sink"):
+                for resource in ("state", "report"):
+                    status, payload = leader.request("GET", f"/api/v3/cluster/process/{name}/{resource}")
+                    print(f"{name} {resource} ({status}): {str(payload)[-4000:]}", flush=True)
+            raise
+        finally:
+            media.shutdown()
+            serve.join(timeout=3)
 
 
 def verify_placement_groups(leader, fixture, link_to_worker):
@@ -596,6 +681,10 @@ def exercise(binary, root, upgrade_from=None, go_reference=None):
         if upgrade_from is not None:
             old_resource_status, _ = leader_node.request("GET", "/api/v3/cluster/node/2/resources")
             assert old_resource_status in (200, 404, 503)
+            schema_status, old_schema = leader_node.request("GET", "/api/swagger/doc.json")
+            assert schema_status == 200
+            old_process = old_schema["paths"]["/api/v3/cluster/process"]["post"]
+            old_supports_references = "shared_outputs" in old_process["requestBody"]["content"]["application/json"]["schema"]["properties"]
             leader_node.call("PUT", "/db/kv/pre-upgrade", {"value": "retained"})
             for index in range(68):
                 leader_node.call("PUT", f"/db/kv/pre-upgrade-{index}", {"value": index})
@@ -635,6 +724,17 @@ def exercise(binary, root, upgrade_from=None, go_reference=None):
                             print("Mixed-version cluster rejected a GPU session reservation.", flush=True)
                         else:
                             leader_node.call("DELETE", "/process/mixed-version-gpu")
+                        fixture = gpu_job("mixed-version-reference")
+                        fixture.pop("placement")
+                        fixture["autostart"] = False
+                        fixture["shared_outputs"] = {"output": "https://media.example.test/fixture"}
+                        status, problem = leader_node.request("POST", "/api/v3/cluster/process", fixture)
+                        assert status == (200 if old_supports_references else 409), (status, problem)
+                        if status == 409:
+                            assert "support cluster process references" in " ".join(problem["details"])
+                            print("Mixed-version cluster rejected a shared process output.", flush=True)
+                        else:
+                            leader_node.call("DELETE", "/process/mixed-version-reference")
                 assert leader_node.call("GET", "/db/kv/pre-upgrade")["value"] == "retained"
                 assert leader_node.call("GET", "/db/kv/pre-upgrade-67")["value"] == 67
                 leader_node.call("PUT", f"/db/kv/upgrade-step-{voter}", {"value": voter})
@@ -851,6 +951,7 @@ def exercise(binary, root, upgrade_from=None, go_reference=None):
         }
         verify_placement_groups(leader_node, video_config, links[leader_node.id, 4])
         verify_gpu_reservations(leader_node)
+        verify_process_references(leader_node, cohort[2], worker.directory.parent)
         started = time.monotonic()
         leader_node.call("POST", "/process", video_config)
         original = eventually(lambda: media_running(leader_node, 4), "learner never ran FFmpeg")
@@ -896,14 +997,23 @@ def exercise(binary, root, upgrade_from=None, go_reference=None):
                 conn.close()
         for _ in range(6):
             eventually(reopen_event_stream, "disconnected event client retained its stream slot", seconds=5)
-        events = HTTPConnection("127.0.0.1", leader_node.api, timeout=9)
-        try:
+        def filtered_event_stream():
+            events = HTTPConnection("127.0.0.1", leader_node.api, timeout=9)
             events.request("POST", "/api/v3/cluster/events/process",
                            body=json.dumps({"filters": [{"pid": "^video$", "type": "^progress$"}]}),
                            headers={"Authorization": f"Bearer {leader_node.token}",
                                     "Content-Type": "application/json"})
             response = events.getresponse()
-            assert response.status == 200 and response.headers.get_content_type() == "application/x-json-stream"
+            if response.status != 200:
+                status, error = response.status, response.read(2048)
+                events.close()
+                if status == 503 and b"event stream capacity reached" in error:
+                    return None
+                raise AssertionError(f"filtered event stream returned {status}: {error}")
+            return events, response
+        events, response = eventually(filtered_event_stream, "filtered event stream did not get a slot", seconds=5)
+        try:
+            assert response.headers.get_content_type() == "application/x-json-stream"
             assert json.loads(response.readline()) == {"type": "keepalive"}
             for _ in range(6):
                 event = json.loads(response.readline(16384))

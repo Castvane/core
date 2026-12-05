@@ -65,6 +65,28 @@ Set limits from verified hardware and driver capacity. Jobs without a session de
 
 Upgrade every cluster member before submitting the first reservation. Once a reservation command has entered the Raft log, new members must support GPU session reservations. A downgrade requires restoring a backup taken before the first reservation command into an isolated cluster.
 
+### Connect jobs across workers
+
+Use the existing input reference syntax `#source:output=playlist`. Add a `shared_outputs` map to the producer's cluster process configuration when the consumer can run on a different worker. Each key is the ID of an existing producer output. Each value is the corresponding reader URL reachable from the consumer nodes.
+
+```json
+{"id":"source","shared_outputs":{"playlist":"https://media.example.test/live/index.m3u8"}}
+```
+
+```json
+{"id":"consumer","input":[{"id":"video","address":"#source:output=playlist:source=https"}]}
+```
+
+Maintain the producer's existing output configuration. The reader URL can point to an HTTP media service that serves the generated files or to an RTMP server that accepts the producer's publication and serves readers. Cross-node reader URLs support HTTP, HTTPS, RTMP, and RTMPS. Use an explicit `:domain=NAME` selector for a producer whose domain is nonempty. The optional `:source=PROTOCOL` selector must match the reader URL scheme for a cross-node link. Same-node references continue through the worker's local process engine.
+
+Reader URLs accept up to 2048 bytes. Configure up to 32 outputs per producer. Use a routable host and keep credentials, query strings, and fragments out of the reader URL. Consumer inputs still pass through the worker's FFmpeg input policy. The process detail route shows `shared_outputs` when configured. The committed consumer configuration retains its `#` reference.
+
+A consumer waits when a producer has no eligible lease or when a cross-node output lacks a configured reader URL. A consumer's deadline is limited by the earliest producer lease in its dependency chain. When a producer relocates or stops, the worker fences the previous consumer execution. A fresh producer epoch can start a new consumer execution on the existing consumer placement. Configure reconnect options for media startup and transient availability. The scheduler checks ownership independently of whether a reader URL currently serves playable media.
+
+Provide reachable media delivery for every possible producer worker. A shared reader URL must continue to point to the correct output after relocation. Castvane does not automatically relay local files or rewrite worker-local transport addresses for these references. Shared HLS delivery was tested with FFmpeg on the four-node fixture.
+
+Upgrade every cluster member before creating or editing reference configurations. Configuration requests reject missing processes or outputs, mismatched domains and dependency cycles. New members must support the feature after a reference configuration command has entered the Raft log. A downgrade requires restoring an earlier backup into an isolated cluster.
+
 ### Placement groups
 
 - Set `placement.affinity` to a shared name to run pipeline stages on the same node. The first active lease anchors the group. A stage that cannot run on that node waits for a compatible placement.

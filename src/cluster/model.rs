@@ -175,6 +175,8 @@ impl Requirements {
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct Job {
     pub config: Value,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub shared_outputs: BTreeMap<String, String>,
     #[serde(default)]
     pub requirements: Requirements,
     #[serde(default)]
@@ -192,6 +194,10 @@ pub struct Job {
 }
 
 impl Job {
+    pub(crate) fn has_cluster_references(&self) -> bool {
+        !self.shared_outputs.is_empty() || super::references::has_references(&self.config)
+    }
+
     fn same_groups(&self, other: &Self) -> bool {
         self.requirements.affinity == other.requirements.affinity
             && self.requirements.failure_domain_group == other.requirements.failure_domain_group
@@ -211,6 +217,11 @@ pub struct Assignment {
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub enum Action {
+    ConfigureReferences {
+        key: String,
+        value: Value,
+        expected: u64,
+    },
     Put {
         collection: Collection,
         key: String,
@@ -304,6 +315,7 @@ pub enum Applied {
     Missing,
     Conflict,
     Invalid,
+    InvalidReferences,
     Full,
 }
 
@@ -330,6 +342,8 @@ pub struct Data {
     pub relocation_cancellation_used: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub gpu_sessions_used: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub process_references_used: bool,
 }
 
 impl Data {
@@ -458,12 +472,16 @@ impl Data {
         if matches!(command.action, Action::CancelRelocation { .. }) {
             self.relocation_cancellation_used = true;
         }
+        if matches!(command.action, Action::ConfigureReferences { .. }) {
+            self.process_references_used = true;
+        }
         // Older members discard GPU session fields when replaying a process write.
         if let Action::Put {
             collection: Collection::Process,
             value,
             ..
-        } = &command.action
+        }
+        | Action::ConfigureReferences { value, .. } = &command.action
             && value["requirements"]["capacity"]["gpu_sessions"]
                 .as_object()
                 .is_some_and(|devices| !devices.is_empty())
@@ -483,6 +501,34 @@ impl Data {
 
     fn mutate(&mut self, revision: u64, action: &Action) -> Applied {
         match action {
+            Action::ConfigureReferences {
+                key,
+                value,
+                expected,
+            } => {
+                if self
+                    .get(Collection::Process, key)
+                    .map_or(0, |record| record.revision)
+                    != *expected
+                {
+                    return Applied::Conflict;
+                }
+                let Ok(job) = serde_json::from_value::<Job>(value.clone()) else {
+                    return Applied::Invalid;
+                };
+                if !super::references::valid_definition(self, key, &job) {
+                    return Applied::InvalidReferences;
+                }
+                return self.mutate(
+                    revision,
+                    &Action::Put {
+                        collection: Collection::Process,
+                        key: key.clone(),
+                        value: value.clone(),
+                        expected: Some(*expected),
+                    },
+                );
+            }
             Action::Put {
                 collection,
                 key,

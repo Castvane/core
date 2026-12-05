@@ -27,7 +27,7 @@ use crate::{
     App,
     auth::Identity,
     cluster::{
-        Cluster, Failure, diagnostics,
+        Cluster, Failure, PlacementFeature, diagnostics,
         model::{Action, Collection, Job, Node, Requirements},
     },
 };
@@ -181,6 +181,13 @@ impl From<Failure> for ApiError {
                 StatusCode::CONFLICT,
                 "all cluster members must be reachable and support GPU session reservations",
             ),
+            Failure::ProcessReferencesUpgrade => Self::Http(
+                StatusCode::CONFLICT,
+                "all cluster members must be reachable and support cluster process references",
+            ),
+            Failure::InvalidReferences => {
+                Self::bad_request("invalid process reference graph or shared output")
+            }
             Failure::Full => {
                 Self::Http(StatusCode::INSUFFICIENT_STORAGE, "cluster capacity reached")
             }
@@ -787,9 +794,11 @@ async fn process_get(
     Path(id): Path<String>,
 ) -> Reply {
     let (_, job) = find_job(authorized(&app, &actor)?, &id).await?;
-    Ok(Json(
-        json!({"id":id,"config":job.config,"metadata":job.metadata,"desired":job.desired,"assignment":job.assignment,"placement":job.requirements}),
-    ))
+    let mut result = json!({"id":id,"config":job.config,"metadata":job.metadata,"desired":job.desired,"assignment":job.assignment,"placement":job.requirements});
+    if !job.shared_outputs.is_empty() {
+        result["shared_outputs"] = json!(job.shared_outputs);
+    }
+    Ok(Json(result))
 }
 
 async fn process_config(
@@ -803,7 +812,7 @@ async fn process_config(
 
 async fn save_job(cluster: &Cluster, key: String, job: Job, expected: u64) -> Reply {
     let config = job.config.clone();
-    cluster.write(job_update(key, job, expected)).await?;
+    cluster.write(job_update(key, job, expected, false)).await?;
     Ok(Json(config))
 }
 
@@ -814,23 +823,38 @@ async fn configure_job(cluster: &Cluster, key: String, job: Job, expected: u64) 
     if !job.requirements.gpu_sessions_valid() {
         return Err(ApiError::bad_request("invalid GPU session reservations"));
     }
-    let groups = job.requirements.has_groups();
-    let gpu_sessions = !job.requirements.capacity.gpu_sessions.is_empty();
-    if groups || gpu_sessions {
+    let mut features = Vec::new();
+    if job.requirements.has_groups() {
+        features.push(PlacementFeature::Groups);
+    }
+    if !job.requirements.capacity.gpu_sessions.is_empty() {
+        features.push(PlacementFeature::GpuSessions);
+    }
+    let has_references = job.has_cluster_references();
+    if has_references {
+        features.push(PlacementFeature::ProcessReferences);
+    }
+    if !features.is_empty() {
         let config = job.config.clone();
-        cluster
-            .write_placement(job_update(key, job, expected), groups, gpu_sessions)
-            .await?;
+        let action = job_update(key, job, expected, has_references);
+        cluster.write_placement(action, &features).await?;
         Ok(Json(config))
     } else {
         save_job(cluster, key, job, expected).await
     }
 }
 
-fn job_update(key: String, mut job: Job, expected: u64) -> Action {
+fn job_update(key: String, mut job: Job, expected: u64, validate_references: bool) -> Action {
     job.updated_at = crate::engine::unix_now();
     if expected == 0 {
         job.created_at = job.updated_at;
+    }
+    if validate_references {
+        return Action::ConfigureReferences {
+            key,
+            value: json!(job),
+            expected,
+        };
     }
     Action::Put {
         collection: Collection::Process,
@@ -859,11 +883,19 @@ async fn process_add(
         .transpose()
         .map_err(|_| Failure::Invalid)?
         .unwrap_or_default();
+    let shared_outputs = config
+        .get("shared_outputs")
+        .cloned()
+        .map(serde_json::from_value)
+        .transpose()
+        .map_err(|_| Failure::InvalidReferences)?
+        .unwrap_or_default();
     let config = normalize(config)?;
     reserve_config(&config, &mut requirements);
     let desired = config["autostart"].as_bool().unwrap_or(false);
     let job = Job {
         config,
+        shared_outputs,
         requirements,
         desired,
         metadata: Default::default(),
@@ -891,6 +923,10 @@ async fn process_update(
     if let Some(value) = fields.get("placement") {
         job.requirements =
             serde_json::from_value::<Requirements>(value.clone()).map_err(|_| Failure::Invalid)?;
+    }
+    if let Some(value) = fields.get("shared_outputs") {
+        job.shared_outputs =
+            serde_json::from_value(value.clone()).map_err(|_| Failure::InvalidReferences)?;
     }
     let old = job.config.as_object_mut().ok_or(Failure::Invalid)?;
     old.extend(fields.clone());
@@ -1200,7 +1236,7 @@ async fn relocate_legacy(cluster: &Cluster, groups: Vec<LegacyRelocation>) -> Re
         }
         if job.requirements.node != target {
             job.requirements.node = target;
-            changes.push(job_update(id, job, record.revision));
+            changes.push(job_update(id, job, record.revision, false));
         }
     }
     cluster.write_batch(changes).await?;

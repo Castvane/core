@@ -474,15 +474,15 @@ fn destinations(address: &str) -> Result<Vec<&str>, Error> {
         .collect()
 }
 
-struct Reference<'a> {
-    id: &'a str,
-    domain: &'a str,
-    output: &'a str,
-    source: &'a str,
+pub(crate) struct Reference<'a> {
+    pub id: &'a str,
+    pub domain: &'a str,
+    pub output: &'a str,
+    pub source: &'a str,
 }
 
 impl<'a> Reference<'a> {
-    fn parse(address: &'a str) -> Result<Option<Self>, Error> {
+    pub fn parse(address: &'a str) -> Result<Option<Self>, Error> {
         let Some(value) = address.strip_prefix('#') else {
             return Ok(None);
         };
@@ -497,7 +497,9 @@ impl<'a> Reference<'a> {
             output: "",
             source: "",
         };
-        let parts = Regex::new(r":(output|domain|source)=").map_err(|_| Error::Internal)?;
+        static PARTS: std::sync::LazyLock<Result<Regex, regex::Error>> =
+            std::sync::LazyLock::new(|| Regex::new(r":(output|domain|source)="));
+        let parts = PARTS.as_ref().map_err(|_| Error::Internal)?;
         let markers: Vec<_> = parts.find_iter(value).collect();
         for (index, marker) in markers.iter().enumerate() {
             let end = markers.get(index + 1).map_or(value.len(), |m| m.start());

@@ -1065,10 +1065,16 @@ fn cluster_paths(spec: &mut Value) {
     ] {
         let operation = &mut spec["paths"][path][method];
         operation["requestBody"] = json!({"required":true,"content":{"application/json":{"schema":{
-            "type":"object","properties":{"placement":{"$ref":"#/components/schemas/ClusterPlacement"}}
+            "type":"object","properties":{
+                "placement":{"$ref":"#/components/schemas/ClusterPlacement"},
+                "shared_outputs":{"type":"object","maxProperties":32,
+                    "description":"Explicit network reader URL keyed by producer output ID for use by a cluster process reference.",
+                    "additionalProperties":{"type":"string","format":"uri","maxLength":2048},
+                    "example":{"playlist":"https://media.example.test/live/index.m3u8"}}
+            }
         }}}});
         operation["description"] = json!(
-            "Create or update a process on the cluster leader. Placement groups and GPU session requests require support from every current member. A process with a lease must stop and release it before changing groups or reservations."
+            "Create or update a process on the cluster leader. Placement groups, GPU session requests and cluster references require support from every current member. A process with a lease must stop and release it before changing groups or reservations. A cross-node process reference uses the producer's shared reader URL."
         );
     }
     cluster_iam_paths(spec);

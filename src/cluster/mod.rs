@@ -2,6 +2,7 @@ pub(crate) mod diagnostics;
 pub(crate) mod files;
 pub mod model;
 mod network;
+mod references;
 mod storage;
 pub(crate) mod work;
 
@@ -33,7 +34,8 @@ use zeroize::Zeroizing;
 
 use crate::{StartupError, persistence::Store};
 use model::{Action, Applied, CodecSessions, Collection, Command, Data, Node, Role, valid_key};
-use network::{Network, PlacementFeature};
+use network::Network;
+pub(crate) use network::PlacementFeature;
 use storage::SqliteStore;
 
 openraft::declare_raft_types!(pub Types: D = Command, R = Applied);
@@ -533,6 +535,7 @@ impl Cluster {
             Applied::Missing => Err(Failure::Missing),
             Applied::Conflict => Err(Failure::Conflict),
             Applied::Invalid => Err(Failure::Invalid),
+            Applied::InvalidReferences => Err(Failure::InvalidReferences),
             Applied::Full => Err(Failure::Full),
         }
     }
@@ -722,6 +725,10 @@ impl Cluster {
             self.require_placement_feature(members, PlacementFeature::GpuSessions)
                 .await?;
         }
+        if state.process_references_used {
+            self.require_placement_feature(members, PlacementFeature::ProcessReferences)
+                .await?;
+        }
         Ok(())
     }
 
@@ -743,6 +750,7 @@ impl Cluster {
                     PlacementFeature::Groups => Failure::PlacementUpgrade,
                     PlacementFeature::CancelRelocation => Failure::RelocationUpgrade,
                     PlacementFeature::GpuSessions => Failure::GpuSessionsUpgrade,
+                    PlacementFeature::ProcessReferences => Failure::ProcessReferencesUpgrade,
                 });
             }
         }
@@ -768,17 +776,11 @@ impl Cluster {
     pub(crate) async fn write_placement(
         &self,
         action: Action,
-        groups: bool,
-        gpu_sessions: bool,
+        features: &[PlacementFeature],
     ) -> Result<(), Failure> {
         let _update = self.topology.try_lock().map_err(|_| Failure::Conflict)?;
-        if groups {
-            self.require_current_placement_feature(PlacementFeature::Groups)
-                .await?;
-        }
-        if gpu_sessions {
-            self.require_current_placement_feature(PlacementFeature::GpuSessions)
-                .await?;
+        for &feature in features {
+            self.require_current_placement_feature(feature).await?;
         }
         self.write(action).await?;
         Ok(())
@@ -989,6 +991,8 @@ pub enum Failure {
     PlacementUpgrade,
     RelocationUpgrade,
     GpuSessionsUpgrade,
+    ProcessReferencesUpgrade,
+    InvalidReferences,
     Full,
     Unavailable,
     Uncertain,

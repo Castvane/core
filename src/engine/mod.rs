@@ -25,6 +25,7 @@ use tokio::{
 };
 
 pub(crate) use budget::Budget;
+pub(crate) use command::Reference as ProcessReference;
 pub(crate) use command::validate_references;
 pub(crate) use command::{Options, sanitize};
 pub(crate) use model::*;

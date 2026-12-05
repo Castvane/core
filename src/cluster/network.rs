@@ -50,12 +50,14 @@ pub(super) const VERSION: &str = "/internal/cluster/v1";
 const PLACEMENT_GROUPS_PATH: &str = "/placement/groups";
 const RELOCATION_CANCEL_PATH: &str = "/placement/cancel-relocation";
 const GPU_SESSIONS_PATH: &str = "/placement/gpu-sessions";
+const PROCESS_REFERENCES_PATH: &str = "/placement/process-references";
 
 #[derive(Clone, Copy)]
-pub(super) enum PlacementFeature {
+pub(crate) enum PlacementFeature {
     Groups,
     CancelRelocation,
     GpuSessions,
+    ProcessReferences,
 }
 
 #[derive(Clone)]
@@ -100,6 +102,7 @@ impl Network {
             PlacementFeature::Groups => PLACEMENT_GROUPS_PATH,
             PlacementFeature::CancelRelocation => RELOCATION_CANCEL_PATH,
             PlacementFeature::GpuSessions => GPU_SESSIONS_PATH,
+            PlacementFeature::ProcessReferences => PROCESS_REFERENCES_PATH,
         };
         self.client()
             .get(format!("{}{VERSION}{path}", peer.address))
@@ -306,6 +309,10 @@ pub async fn serve(
                 )
                 .route(
                     GPU_SESSIONS_PATH,
+                    axum::routing::get(|| async { StatusCode::NO_CONTENT }),
+                )
+                .route(
+                    PROCESS_REFERENCES_PATH,
                     axum::routing::get(|| async { StatusCode::NO_CONTENT }),
                 )
                 .route(

@@ -220,7 +220,8 @@ fn socket_peer(request: &Request) -> Option<IpAddr> {
 
 async fn read_settings(app: &App) -> Result<(Record, Settings), ApiError> {
     let record = app.store.read().await?;
-    let settings = serde_json::from_value(app.effective(&record)?)?;
+    let settings = Settings::read(&app.effective(&record)?)
+        .map_err(|field| ApiError::validation(field, "invalid value"))?;
     Ok((record, settings))
 }
 
@@ -927,7 +928,8 @@ async fn set_config(
         let hash = hash_password(password).await.map_err(ApiError::Internal)?;
         Store::save_password(&mut tx, &hash, &Uuid::new_v4().to_string()).await?;
     } else if let Some(hash) = &record.password_hash {
-        let previous: Settings = serde_json::from_value(app.effective(&record)?)?;
+        let previous = Settings::read(&app.effective(&record)?)
+            .map_err(|field| ApiError::validation(field, "invalid value"))?;
         if previous.api.auth.username != settings.api.auth.username {
             Store::save_password(&mut tx, hash, &Uuid::new_v4().to_string()).await?;
         }

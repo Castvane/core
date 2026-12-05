@@ -361,7 +361,7 @@ impl App {
 
     pub async fn log_level(&self) -> Result<String, StartupError> {
         let record = self.store.read().await?;
-        let settings: Settings = serde_json::from_value(self.effective(&record)?)?;
+        let settings = Settings::read(&self.effective(&record)?)?;
         Ok(settings.log.level)
     }
 
@@ -435,7 +435,7 @@ pub(crate) fn validate_password(password: &str) -> Result<(), ()> {
 }
 
 pub(crate) fn validate(document: &Value, has_password: bool) -> Result<Settings, &'static str> {
-    let settings: Settings = serde_json::from_value(document.clone()).map_err(|_| "api.access")?;
+    let settings = Settings::read(document)?;
     if settings.id.is_empty() {
         return Err("id");
     }
@@ -465,9 +465,6 @@ pub(crate) fn validate(document: &Value, has_password: bool) -> Result<Settings,
         {
             return Err("api");
         }
-    }
-    if settings.api.access.trusted_proxies.len() > 64 {
-        return Err("api.access.trusted_proxies");
     }
     if document["log"]["max_lines"]
         .as_i64()

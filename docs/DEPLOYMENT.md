@@ -52,6 +52,8 @@ CORE_API_ACCESS_TRUSTED_PROXIES=127.0.0.1/32
 
 Replace the proxy range with the exact source address Core sees. The proxy must send the actual client IP and a single `X-Forwarded-Proto: https` value for HTTPS traffic. Core then applies its HTTPS API access policy. Provision the login secret through the normal deployment configuration. Run `python3 scripts/test-reverse-proxy.py target/release/restreamer-core` for the isolated Linux check of TLS termination, authentication, and trusted forwarding.
 
+Core accepts up to 64 trusted proxy CIDRs and up to 1,024 CIDRs in each HTTP or HTTPS API allow or block list.
+
 ### Monitoring
 
 Use a scraper on a private listener and restrict metrics with network policy. Enable Prometheus metrics and assign a managed identity the `api` resource `/metrics` with action `read`. Write its access JWT to a private credentials file and rotate it before expiration. The [Prometheus example](../examples/monitoring/prometheus.yml) consumes that file. Import the [Grafana example](../examples/monitoring/grafana.json) and select that Prometheus data source. Optional GPU and cluster panels show data only when the service reports those series. Tune alerting to readiness failures, FFmpeg restarts, decreasing disk space, viewer saturation and certificate deadlines. Use authenticated cluster health to check quorum. `/readyz` checks that a clustered node observes a leader and sees itself in membership, which can lag during a partition. Collect bounded logs to an external service when extended retention is required. [Operations metrics](PHASE_4_STATUS.md)

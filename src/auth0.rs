@@ -10,6 +10,7 @@ use jsonwebtoken::{
     jwk::{AlgorithmParameters, JwkSet, KeyAlgorithm, KeyOperations, PublicKeyUse},
 };
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use sha2::{Digest, Sha256};
 use tokio::sync::Mutex;
 
@@ -95,6 +96,75 @@ struct Binding<'a> {
 }
 
 impl Settings {
+    pub(crate) fn read(value: Option<&Value>) -> Result<Self, ()> {
+        let Some(value) = value else {
+            return Ok(Self::default());
+        };
+        let settings = value.as_object().ok_or(())?;
+        let enable = match settings.get("enable") {
+            None => false,
+            Some(value) => value.as_bool().ok_or(())?,
+        };
+        let Some(tenants) = settings.get("tenants").filter(|value| !value.is_null()) else {
+            return Ok(Self {
+                enable,
+                tenants: None,
+            });
+        };
+        let tenants = tenants
+            .as_array()
+            .filter(|entries| entries.len() <= MAX_TENANTS)
+            .ok_or(())?;
+        let mut remaining = MAX_BINDINGS;
+        let tenants = tenants
+            .iter()
+            .map(|value| {
+                let tenant = value.as_object().ok_or(())?;
+                let string = |field, limit| match tenant.get(field) {
+                    None => Ok(String::new()),
+                    Some(value) => config_text(value, limit),
+                };
+                let users = tenant
+                    .get("users")
+                    .filter(|value| !value.is_null())
+                    .map(|value| {
+                        let users = value.as_array().ok_or(())?;
+                        remaining = remaining.checked_sub(users.len()).ok_or(())?;
+                        users.iter().map(|user| config_text(user, 256)).collect()
+                    })
+                    .transpose()?;
+                let bindings = tenant
+                    .get("bindings")
+                    .map(|value| {
+                        let bindings = value.as_object().ok_or(())?;
+                        remaining = remaining.checked_sub(bindings.len()).ok_or(())?;
+                        bindings
+                            .iter()
+                            .map(|(subject, name)| {
+                                if subject.len() > 256 {
+                                    return Err(());
+                                }
+                                Ok((subject.clone(), config_text(name, 128)?))
+                            })
+                            .collect()
+                    })
+                    .transpose()?
+                    .unwrap_or_default();
+                Ok(Tenant {
+                    domain: string("domain", 253)?,
+                    audience: string("audience", 512)?,
+                    clientid: string("clientid", 128)?,
+                    users,
+                    bindings,
+                })
+            })
+            .collect::<Result<_, ()>>()?;
+        Ok(Self {
+            enable,
+            tenants: Some(tenants),
+        })
+    }
+
     pub(crate) fn validate(&self, root: &str) -> bool {
         if !self.enable {
             return true;
@@ -173,6 +243,14 @@ impl Settings {
                 b.username == username && b.tenant.binding(b.subject, username) == session.binding
             })
     }
+}
+
+fn config_text(value: &Value, limit: usize) -> Result<String, ()> {
+    value
+        .as_str()
+        .filter(|value| value.len() <= limit)
+        .map(str::to_owned)
+        .ok_or(())
 }
 
 pub(crate) fn parse_environment(value: &str) -> Result<Vec<Tenant>, &'static str> {

@@ -271,6 +271,61 @@ async fn discovery_local_login_refresh_and_policy() {
 }
 
 #[tokio::test]
+async fn configuration_rejects_malformed_and_oversized_security_settings() {
+    let dir = TempDir::new().unwrap();
+    let server = Instance::open(&dir, &[]).await;
+    for (field, api) in [
+        (
+            "api.access.http",
+            json!({"access":{"http":{"allow":["not a CIDR"]}}}),
+        ),
+        (
+            "api.access.https",
+            json!({"access":{"https":{"block":vec!["192.0.2.0/24"; 1025]}}}),
+        ),
+        (
+            "api.access.trusted_proxies",
+            json!({"access":{"trusted_proxies":vec!["192.0.2.0/24"; 65]}}),
+        ),
+        (
+            "api.auth.auth0",
+            json!({"auth":{"auth0":{"tenants":[{"users":vec!["fixture"; 129]}]}}}),
+        ),
+    ] {
+        let response = server
+            .request(
+                "PUT",
+                "/api/v3/config",
+                Some(json!({"version":3,"name":"rejected","api":api})),
+                None,
+            )
+            .await;
+        assert_eq!(
+            response,
+            (StatusCode::CONFLICT, json!({ (field): ["invalid value"] }))
+        );
+    }
+    let (status, document) = server.request("GET", "/api/v3/config", None, None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_ne!(document["config"]["name"], "rejected");
+    let (status, _) = server
+        .request(
+            "PUT",
+            "/api/v3/config",
+            Some(json!({
+                "version":3, "api":{"access":{"http":{"allow":["127.0.0.0/8"],"block":null}}}
+            })),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        server.request("GET", "/api/v3/config", None, None).await.0,
+        200
+    );
+}
+
+#[tokio::test]
 async fn partial_updates_are_atomic_and_configuration_survives_restart() {
     let dir = TempDir::new().unwrap();
     let server = Instance::open(&dir, &[("CORE_NAME", "environment name")]).await;

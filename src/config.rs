@@ -7,7 +7,6 @@ use zeroize::Zeroizing;
 
 pub const SCHEMA: i64 = 3;
 
-#[derive(Deserialize)]
 pub struct Settings {
     pub id: String,
     pub name: String,
@@ -16,46 +15,119 @@ pub struct Settings {
     pub api: ApiSettings,
 }
 
-#[derive(Deserialize)]
 pub struct LogSettings {
     pub level: String,
 }
 
-#[derive(Deserialize)]
 pub struct ApiSettings {
     pub read_only: bool,
     pub access: AccessSettings,
     pub auth: AuthSettings,
 }
 
-#[derive(Deserialize)]
 pub struct AccessSettings {
-    #[serde(default)]
     pub trusted_proxies: Vec<ipnet::IpNet>,
     pub http: NetworkPolicy,
     pub https: NetworkPolicy,
 }
 
-#[derive(Deserialize)]
 pub struct NetworkPolicy {
     pub allow: Option<Vec<IpNet>>,
     pub block: Option<Vec<IpNet>>,
 }
 
-#[derive(Deserialize)]
 pub struct AuthSettings {
     pub enable: bool,
     pub disable_localhost: bool,
     pub username: String,
     pub jwt: JwtSettings,
-    #[serde(default)]
     pub(crate) auth0: crate::auth0::Settings,
 }
 
-#[derive(Deserialize)]
 pub struct JwtSettings {
     pub access_ttl_sec: i64,
     pub refresh_ttl_sec: i64,
+}
+
+impl Settings {
+    /// Project the runtime settings from the merged JSON document.
+    pub(crate) fn read(document: &Value) -> Result<Self, &'static str> {
+        let api = &document["api"];
+        let access = &api["access"];
+        let auth = &api["auth"];
+        let jwt = &auth["jwt"];
+        let auth0 =
+            crate::auth0::Settings::read(auth.get("auth0")).map_err(|_| "api.auth.auth0")?;
+        let string = |value: &Value, field, limit| {
+            value
+                .as_str()
+                .filter(|value| value.len() <= limit)
+                .map(str::to_owned)
+                .ok_or(field)
+        };
+        Ok(Self {
+            id: document["id"].as_str().ok_or("id")?.to_owned(),
+            name: string(&document["name"], "name", 256)?,
+            address: string(&document["address"], "address", 256)?,
+            log: LogSettings {
+                level: string(&document["log"]["level"], "log.level", 16)?,
+            },
+            api: ApiSettings {
+                read_only: api["read_only"].as_bool().ok_or("api.read_only")?,
+                access: AccessSettings {
+                    trusted_proxies: match access.get("trusted_proxies") {
+                        None => Vec::new(),
+                        Some(value) => networks(value, 64).ok_or("api.access.trusted_proxies")?,
+                    },
+                    http: NetworkPolicy::read(&access["http"]).ok_or("api.access.http")?,
+                    https: NetworkPolicy::read(&access["https"]).ok_or("api.access.https")?,
+                },
+                auth: AuthSettings {
+                    enable: auth["enable"].as_bool().ok_or("api.auth.enable")?,
+                    disable_localhost: auth["disable_localhost"]
+                        .as_bool()
+                        .ok_or("api.auth.disable_localhost")?,
+                    username: string(&auth["username"], "api.auth.username", 128)?,
+                    jwt: JwtSettings {
+                        access_ttl_sec: jwt["access_ttl_sec"].as_i64().ok_or("api.auth.jwt")?,
+                        refresh_ttl_sec: jwt["refresh_ttl_sec"].as_i64().ok_or("api.auth.jwt")?,
+                    },
+                    auth0,
+                },
+            },
+        })
+    }
+}
+
+fn networks(value: &Value, maximum: usize) -> Option<Vec<IpNet>> {
+    let entries = value.as_array()?;
+    if entries.len() > maximum {
+        return None;
+    }
+    entries
+        .iter()
+        .map(|value| {
+            value
+                .as_str()
+                .filter(|value| value.len() <= 64)?
+                .parse()
+                .ok()
+        })
+        .collect()
+}
+
+impl NetworkPolicy {
+    fn read(value: &Value) -> Option<Self> {
+        let fields = value.as_object()?;
+        let read = |key| match fields.get(key) {
+            None | Some(Value::Null) => Some(None),
+            Some(value) => networks(value, 1024).map(Some),
+        };
+        Some(Self {
+            allow: read("allow")?,
+            block: read("block")?,
+        })
+    }
 }
 
 #[derive(Default, Deserialize, Serialize)]

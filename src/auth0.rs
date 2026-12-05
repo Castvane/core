@@ -111,57 +111,9 @@ impl Settings {
                 tenants: None,
             });
         };
-        let tenants = tenants
-            .as_array()
-            .filter(|entries| entries.len() <= MAX_TENANTS)
-            .ok_or(())?;
-        let mut remaining = MAX_BINDINGS;
-        let tenants = tenants
-            .iter()
-            .map(|value| {
-                let tenant = value.as_object().ok_or(())?;
-                let string = |field, limit| match tenant.get(field) {
-                    None => Ok(String::new()),
-                    Some(value) => config_text(value, limit),
-                };
-                let users = tenant
-                    .get("users")
-                    .filter(|value| !value.is_null())
-                    .map(|value| {
-                        let users = value.as_array().ok_or(())?;
-                        remaining = remaining.checked_sub(users.len()).ok_or(())?;
-                        users.iter().map(|user| config_text(user, 256)).collect()
-                    })
-                    .transpose()?;
-                let bindings = tenant
-                    .get("bindings")
-                    .map(|value| {
-                        let bindings = value.as_object().ok_or(())?;
-                        remaining = remaining.checked_sub(bindings.len()).ok_or(())?;
-                        bindings
-                            .iter()
-                            .map(|(subject, name)| {
-                                if subject.len() > 256 {
-                                    return Err(());
-                                }
-                                Ok((subject.clone(), config_text(name, 128)?))
-                            })
-                            .collect()
-                    })
-                    .transpose()?
-                    .unwrap_or_default();
-                Ok(Tenant {
-                    domain: string("domain", 253)?,
-                    audience: string("audience", 512)?,
-                    clientid: string("clientid", 128)?,
-                    users,
-                    bindings,
-                })
-            })
-            .collect::<Result<_, ()>>()?;
         Ok(Self {
             enable,
-            tenants: Some(tenants),
+            tenants: Some(read_tenants(tenants).map_err(|_| ())?),
         })
     }
 
@@ -188,7 +140,6 @@ impl Settings {
                 .iter()
                 .all(|b| seen.insert((&b.tenant.domain, &b.tenant.clientid, b.subject)))
     }
-
     fn bindings<'a>(&'a self, root: &'a str) -> impl Iterator<Item = Binding<'a>> {
         self.tenants
             .iter()
@@ -245,12 +196,72 @@ impl Settings {
     }
 }
 
-fn config_text(value: &Value, limit: usize) -> Result<String, ()> {
-    value
-        .as_str()
-        .filter(|value| value.len() <= limit)
-        .map(str::to_owned)
-        .ok_or(())
+pub(crate) enum TenantConfigError {
+    Type,
+    Limit,
+}
+
+pub(crate) fn read_tenants(value: &Value) -> Result<Vec<Tenant>, TenantConfigError> {
+    let tenants = value.as_array().ok_or(TenantConfigError::Type)?;
+    if tenants.len() > MAX_TENANTS {
+        return Err(TenantConfigError::Limit);
+    }
+    let mut remaining = MAX_BINDINGS;
+    tenants
+        .iter()
+        .map(|value| {
+            let tenant = value.as_object().ok_or(TenantConfigError::Type)?;
+            let string = |field, limit| match tenant.get(field) {
+                None => Ok(String::new()),
+                Some(value) => config_text(value, limit),
+            };
+            let users = tenant
+                .get("users")
+                .filter(|value| !value.is_null())
+                .map(|value| {
+                    let users = value.as_array().ok_or(TenantConfigError::Type)?;
+                    remaining = remaining
+                        .checked_sub(users.len())
+                        .ok_or(TenantConfigError::Limit)?;
+                    users.iter().map(|user| config_text(user, 256)).collect()
+                })
+                .transpose()?;
+            let bindings = tenant
+                .get("bindings")
+                .map(|value| {
+                    let bindings = value.as_object().ok_or(TenantConfigError::Type)?;
+                    remaining = remaining
+                        .checked_sub(bindings.len())
+                        .ok_or(TenantConfigError::Limit)?;
+                    bindings
+                        .iter()
+                        .map(|(subject, name)| {
+                            if subject.len() > 256 {
+                                return Err(TenantConfigError::Limit);
+                            }
+                            Ok((subject.clone(), config_text(name, 128)?))
+                        })
+                        .collect()
+                })
+                .transpose()?
+                .unwrap_or_default();
+            Ok(Tenant {
+                domain: string("domain", 253)?,
+                audience: string("audience", 512)?,
+                clientid: string("clientid", 128)?,
+                users,
+                bindings,
+            })
+        })
+        .collect()
+}
+
+fn config_text(value: &Value, limit: usize) -> Result<String, TenantConfigError> {
+    let value = value.as_str().ok_or(TenantConfigError::Type)?;
+    if value.len() > limit {
+        return Err(TenantConfigError::Limit);
+    }
+    Ok(value.to_owned())
 }
 
 pub(crate) fn parse_environment(value: &str) -> Result<Vec<Tenant>, &'static str> {

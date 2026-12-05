@@ -127,7 +127,7 @@ impl Media {
             },
         );
         let s3 = storage["s3"].as_array().into_iter().flatten();
-        for entry in s3.take(32) {
+        for entry in s3.take(crate::config::MAX_S3_BUCKETS) {
             let cfg: S3Config =
                 serde_json::from_value(entry.clone()).map_err(|_| Error::Invalid)?;
             valid_mount(&cfg.mountpoint)?;
@@ -328,7 +328,7 @@ pub fn validate_settings(doc: &Value) -> Result<(), Error> {
     mbytes(&storage["disk"]["cache"]["max_file_size_mbytes"], 1)?;
     Limits::from_document(&doc["sessions"])?;
     if let Some(buckets) = storage["s3"].as_array()
-        && buckets.len() > 32
+        && buckets.len() > crate::config::MAX_S3_BUCKETS
     {
         return Err(Error::Invalid);
     }

@@ -1,11 +1,12 @@
 use std::{collections::BTreeMap, net::SocketAddr, path::PathBuf};
 
 use ipnet::IpNet;
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use serde_json::{Value, json};
 use zeroize::Zeroizing;
 
 pub const SCHEMA: i64 = 3;
+pub(crate) const MAX_S3_BUCKETS: usize = 32;
 
 pub struct Settings {
     pub id: String,
@@ -130,8 +131,7 @@ impl NetworkPolicy {
     }
 }
 
-#[derive(Default, Deserialize, Serialize)]
-#[serde(default)]
+#[derive(Default, Serialize)]
 struct StorageBucket {
     name: String,
     mountpoint: String,
@@ -146,8 +146,7 @@ struct StorageBucket {
     required: bool,
 }
 
-#[derive(Default, Deserialize, Serialize)]
-#[serde(default)]
+#[derive(Default, Serialize)]
 struct StorageCredentials {
     enable: bool,
     username: String,
@@ -682,10 +681,13 @@ pub fn migrate_patch(mut patch: Value) -> Option<Value> {
 }
 
 /// JSON null matches Go's partial update semantics for scalar and struct fields.
-pub(crate) struct InvalidField;
+pub(crate) enum InvalidField {
+    Type,
+    Limit(&'static str, &'static str),
+}
 
 pub(crate) fn merge(target: &mut Value, patch: Value) -> Result<(), InvalidField> {
-    let schema = defaults().map_err(|_| InvalidField)?;
+    let schema = defaults().map_err(|_| InvalidField::Type)?;
     merge_fields(target, patch, &schema, "")
 }
 
@@ -698,7 +700,7 @@ fn merge_fields(
     let string_map = matches!(field, "mimetypes" | "routes") && schema.is_object();
     match (schema, patch) {
         (Value::Object(shape), Value::Object(patch)) if !string_map => {
-            let target = target.as_object_mut().ok_or(InvalidField)?;
+            let target = target.as_object_mut().ok_or(InvalidField::Type)?;
             for (key, value) in patch {
                 if let (Some(field), Some(schema)) = (target.get_mut(&key), shape.get(&key)) {
                     merge_fields(field, value, schema, &key)?;
@@ -707,29 +709,48 @@ fn merge_fields(
         }
         (Value::Object(_), Value::Object(values)) if string_map => {
             if !values.values().all(Value::is_string) {
-                return Err(InvalidField);
+                return Err(InvalidField::Type);
             }
             if target.is_null() {
                 *target = json!({});
             }
-            target.as_object_mut().ok_or(InvalidField)?.extend(values);
+            target
+                .as_object_mut()
+                .ok_or(InvalidField::Type)?
+                .extend(values);
         }
         (Value::Array(_), Value::Null) => *target = Value::Null,
         (Value::Object(_), Value::Null) if string_map => *target = Value::Null,
         (_, Value::Null) => {}
-        (Value::Array(_), value @ Value::Array(_)) if field == "s3" => {
-            let entries: Vec<StorageBucket> =
-                serde_json::from_value(value).map_err(|_| InvalidField)?;
-            *target = serde_json::to_value(entries).map_err(|_| InvalidField)?;
+        (Value::Array(_), Value::Array(items)) if field == "s3" => {
+            if items.len() > MAX_S3_BUCKETS {
+                return Err(InvalidField::Limit("storage", "invalid media settings"));
+            }
+            let schema =
+                serde_json::to_value(StorageBucket::default()).map_err(|_| InvalidField::Type)?;
+            *target = Value::Array(
+                items
+                    .into_iter()
+                    .map(|value| {
+                        let mut bucket = schema.clone();
+                        read_bucket_fields(&mut bucket, value)?;
+                        Ok(bucket)
+                    })
+                    .collect::<Result<_, InvalidField>>()?,
+            );
         }
         (Value::Array(_), value @ Value::Array(_)) if field == "tenants" => {
-            let entries: Vec<crate::auth0::Tenant> =
-                serde_json::from_value(value).map_err(|_| InvalidField)?;
-            *target = serde_json::to_value(entries).map_err(|_| InvalidField)?;
+            let entries = crate::auth0::read_tenants(&value).map_err(|error| match error {
+                crate::auth0::TenantConfigError::Type => InvalidField::Type,
+                crate::auth0::TenantConfigError::Limit => {
+                    InvalidField::Limit("api.auth.auth0", "invalid value")
+                }
+            })?;
+            *target = serde_json::to_value(entries).map_err(|_| InvalidField::Type)?;
         }
         (Value::Array(_), Value::Array(items)) => {
             if !items.iter().all(Value::is_string) {
-                return Err(InvalidField);
+                return Err(InvalidField::Type);
             }
             *target = Value::Array(items);
         }
@@ -739,14 +760,34 @@ fn merge_fields(
                 "max_cpu_usage" | "max_memory_usage" | "max_gpu_usage" | "max_gpu_memory_usage"
             );
             if !floating && !value.is_i64() && !value.is_u64() {
-                return Err(InvalidField);
+                return Err(InvalidField::Type);
             }
             *target = value;
         }
         (Value::Bool(_), value @ Value::Bool(_)) | (Value::String(_), value @ Value::String(_)) => {
             *target = value;
         }
-        _ => return Err(InvalidField),
+        _ => return Err(InvalidField::Type),
+    }
+    Ok(())
+}
+
+// This schema has only two object levels. Unknown fields are discarded, and the
+// known fields keep their defaults when omitted.
+fn read_bucket_fields(target: &mut Value, input: Value) -> Result<(), InvalidField> {
+    let (Some(target), Value::Object(input)) = (target.as_object_mut(), input) else {
+        return Err(InvalidField::Type);
+    };
+    for (key, value) in input {
+        let Some(field) = target.get_mut(&key) else {
+            continue;
+        };
+        match (field, value) {
+            (field @ Value::Object(_), value) => read_bucket_fields(field, value)?,
+            (field @ Value::String(_), value @ Value::String(_))
+            | (field @ Value::Bool(_), value @ Value::Bool(_)) => *field = value,
+            _ => return Err(InvalidField::Type),
+        }
     }
     Ok(())
 }

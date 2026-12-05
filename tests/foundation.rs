@@ -287,10 +287,6 @@ async fn configuration_rejects_malformed_and_oversized_security_settings() {
             "api.access.trusted_proxies",
             json!({"access":{"trusted_proxies":vec!["192.0.2.0/24"; 65]}}),
         ),
-        (
-            "api.auth.auth0",
-            json!({"auth":{"auth0":{"tenants":[{"users":vec!["fixture"; 129]}]}}}),
-        ),
     ] {
         let response = server
             .request(
@@ -323,6 +319,67 @@ async fn configuration_rejects_malformed_and_oversized_security_settings() {
         server.request("GET", "/api/v3/config", None, None).await.0,
         200
     );
+}
+
+#[tokio::test]
+async fn configuration_checks_s3_and_auth0_entries_before_accepting_updates() {
+    let dir = TempDir::new().unwrap();
+    let server = Instance::open(&dir, &[]).await;
+    for (field, detail, mut patch) in [
+        (
+            "storage",
+            "invalid media settings",
+            json!({"storage":{"s3":vec![json!({}); 33]}}),
+        ),
+        (
+            "api.auth.auth0",
+            "invalid value",
+            json!({"api":{"auth":{"auth0":{"tenants":vec![json!({}); 17]}}}}),
+        ),
+        (
+            "api.auth.auth0",
+            "invalid value",
+            json!({"api":{"auth":{"auth0":{"tenants":[{"users":vec!["fixture"; 129]}]}}}}),
+        ),
+    ] {
+        patch["version"] = json!(3);
+        patch["name"] = json!("rejected");
+        let response = server
+            .request("PUT", "/api/v3/config", Some(patch), None)
+            .await;
+        assert_eq!(response, (StatusCode::CONFLICT, json!({(field): [detail]})));
+    }
+    for mut patch in [
+        json!({"storage":{"s3":[{"auth":{"enable":"true"}}]}}),
+        json!({"storage":{"s3":[{"bucket":null}]}}),
+        json!({"api":{"auth":{"auth0":{"tenants":[{"bindings":{"subject":false}}]}}}}),
+    ] {
+        patch["version"] = json!(3);
+        patch["name"] = json!("rejected");
+        let response = server
+            .request("PUT", "/api/v3/config", Some(patch), None)
+            .await;
+        assert_eq!(response.0, StatusCode::BAD_REQUEST);
+        assert_eq!(response.1["details"], json!(["invalid JSON field type"]));
+    }
+    let (_, document) = server.request("GET", "/api/v3/config", None, None).await;
+    assert_ne!(document["config"]["name"], "rejected");
+    let (status, _) = server.request("PUT", "/api/v3/config", Some(json!({
+        "version":3,
+        "storage":{"s3":[{"name":"fixture","mountpoint":"/fixture","region":"us-east-1","unknown":true}]},
+        "api":{"auth":{"auth0":{"tenants":[{"domain":"example.test","users":null}]}}}
+    })), None).await;
+    assert_eq!(status, StatusCode::OK);
+    let (_, document) = server.request("GET", "/api/v3/config", None, None).await;
+    let bucket = &document["config"]["storage"]["s3"][0];
+    assert_eq!(bucket["region"], "us-east-1");
+    assert_eq!(bucket["auth"]["enable"], false);
+    assert_eq!(bucket["use_ssl"], false);
+    assert!(bucket.get("unknown").is_none());
+    let tenant = &document["config"]["api"]["auth"]["auth0"]["tenants"][0];
+    assert_eq!(tenant["domain"], "example.test");
+    assert_eq!(tenant["audience"], "");
+    assert!(tenant["users"].is_null());
 }
 
 #[tokio::test]

@@ -873,8 +873,10 @@ async fn set_config(
         .await?
         .ok_or(ApiError::Internal("missing configuration"))?;
     let mut document = serde_json::from_str(&record.document)?;
-    config::merge(&mut document, patch)
-        .map_err(|_| ApiError::bad_request("invalid JSON field type"))?;
+    config::merge(&mut document, patch).map_err(|error| match error {
+        config::InvalidField::Type => ApiError::bad_request("invalid JSON field type"),
+        config::InvalidField::Limit(field, detail) => ApiError::validation(field, detail),
+    })?;
     let password = take_secret(&mut document, "/api/auth/password");
     if take_secret(&mut document, "/api/auth/jwt/secret").is_some() {
         return Err(ApiError::validation(

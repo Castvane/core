@@ -137,6 +137,52 @@ pub async fn public(State(app): State<Arc<App>>, request: Request) -> Result<Res
     } else {
         path.clone()
     };
+    if matches!(method, Method::GET | Method::HEAD)
+        && let Some(cluster) = &app.cluster
+    {
+        let route = if cluster.has_playback_route(&path) {
+            &path
+        } else {
+            &resolved
+        };
+        if cluster.has_playback_route(route) {
+            if media.private || media.mounted(&resolved)?.0.auth.is_some() {
+                return Err(Error::Forbidden.into());
+            }
+            let target = match cluster.playback_redirect(route).await {
+                Ok(target) => target,
+                Err(failure) => {
+                    let mut response = ApiError::from(failure).into_response();
+                    response
+                        .headers_mut()
+                        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+                    if let Some(origin) = allowed_origin {
+                        cors(response.headers_mut(), origin);
+                    }
+                    return Ok(response);
+                }
+            };
+            if let Some(mut target) = target {
+                if let Some(filename) = &parameters.filename {
+                    target.query_pairs_mut().append_pair("filename", filename);
+                }
+                let location = HeaderValue::from_str(target.as_str())
+                    .map_err(|_| crate::cluster::Failure::Invalid)?;
+                let mut response = StatusCode::TEMPORARY_REDIRECT.into_response();
+                let headers = response.headers_mut();
+                headers.insert(header::LOCATION, location);
+                headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+                headers.insert(
+                    header::REFERRER_POLICY,
+                    HeaderValue::from_static("no-referrer"),
+                );
+                if let Some(origin) = allowed_origin {
+                    cors(headers, origin);
+                }
+                return Ok(response);
+            }
+        }
+    }
     let mut response = if let Some(transport) = &media.transport
         && let Some(prefix) = transport.flv_mount()
         && let Some(channel) = resolved

@@ -76,6 +76,7 @@ struct Deployment {
 }
 
 pub type SharedTelemetry = Arc<tokio::sync::RwLock<Option<Telemetry>>>;
+pub(super) const WORKER_LEASE_MARGIN_MS: u64 = 1500;
 
 pub fn now_ms() -> u64 {
     u64::try_from(time::OffsetDateTime::now_utc().unix_timestamp_nanos() / 1_000_000).unwrap_or(0)
@@ -124,7 +125,7 @@ impl Cluster {
                                     && assignment.node == node.id
                                     && state.leased_placement_allows(id, job, node.id, high_water)
                                     && let Some(projection) = project(&state, &jobs, &node.peers, id, job, high_water)
-                                    && let Some(remaining) = projection.expires_ms.checked_sub(high_water.saturating_add(1500))
+                                    && let Some(remaining) = projection.expires_ms.checked_sub(high_water.saturating_add(WORKER_LEASE_MARGIN_MS))
                                     && (200..=30_000).contains(&remaining)
                                 {
                                     // Fence the old instance before publishing a changed reference.
@@ -158,13 +159,14 @@ impl Cluster {
         let node = self.clone();
         tokio::spawn(async move {
             let mut tick = tokio::time::interval(Duration::from_secs(1));
+            let mut next_zone_probe = Instant::now();
             tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             loop {
                 tokio::select! {
                     _ = node.stop.cancelled() => return,
                     _ = tick.tick() => {
                         if node.raft.current_leader().await == Some(node.id) {
-                            node.schedule().await;
+                            node.schedule(&mut next_zone_probe).await;
                         }
                     }
                 }
@@ -172,7 +174,7 @@ impl Cluster {
         });
     }
 
-    async fn schedule(&self) {
+    async fn schedule(&self, next_zone_probe: &mut Instant) {
         let Ok(state) = self.local().await else {
             return;
         };
@@ -194,6 +196,18 @@ impl Cluster {
                         })
                         .await;
                 }
+                return;
+            }
+        }
+        if state.needs_zone_routing() && Instant::now() >= *next_zone_probe {
+            *next_zone_probe = Instant::now() + Duration::from_secs(5);
+            if let Ok(_update) = self.topology.try_lock()
+                && self
+                    .require_current_placement_feature(super::PlacementFeature::ZoneRouting)
+                    .await
+                    .is_ok()
+                && self.write(Action::EnableZoneRouting).await.is_ok()
+            {
                 return;
             }
         }

@@ -51,6 +51,7 @@ const PLACEMENT_GROUPS_PATH: &str = "/placement/groups";
 const RELOCATION_CANCEL_PATH: &str = "/placement/cancel-relocation";
 const GPU_SESSIONS_PATH: &str = "/placement/gpu-sessions";
 const PROCESS_REFERENCES_PATH: &str = "/placement/process-references";
+const ZONE_ROUTING_PATH: &str = "/placement/zone-routing";
 
 #[derive(Clone, Copy)]
 pub(crate) enum PlacementFeature {
@@ -58,6 +59,7 @@ pub(crate) enum PlacementFeature {
     CancelRelocation,
     GpuSessions,
     ProcessReferences,
+    ZoneRouting,
 }
 
 #[derive(Clone)]
@@ -103,6 +105,7 @@ impl Network {
             PlacementFeature::CancelRelocation => RELOCATION_CANCEL_PATH,
             PlacementFeature::GpuSessions => GPU_SESSIONS_PATH,
             PlacementFeature::ProcessReferences => PROCESS_REFERENCES_PATH,
+            PlacementFeature::ZoneRouting => ZONE_ROUTING_PATH,
         };
         self.client()
             .get(format!("{}{VERSION}{path}", peer.address))
@@ -313,6 +316,10 @@ pub async fn serve(
                 )
                 .route(
                     PROCESS_REFERENCES_PATH,
+                    axum::routing::get(|| async { StatusCode::NO_CONTENT }),
+                )
+                .route(
+                    ZONE_ROUTING_PATH,
                     axum::routing::get(|| async { StatusCode::NO_CONTENT }),
                 )
                 .route(

@@ -22,6 +22,24 @@ import time
 
 PASSWORD = "disposable-cluster-password"
 GPU_FIXTURE = "castvane-test-gpu-not-present"
+TRANSPORT_TOKENS = {"rtmp": "fixture-rtmp+&", "srt": "fixture-srt:,&"}
+SRT_PASSPHRASE = "disposable-srt-fixture-passphrase"
+
+
+def transport_fixture(origins):
+    if not os.environ.get("PHASE3_MEDIAMTX_BINARY"):
+        print("Set PHASE3_MEDIAMTX_BINARY to exercise cluster RTMP and SRT readers.", flush=True)
+        return {}
+    fixtures = {}
+    with ExitStack() as sockets:
+        for node in (3, 4):
+            address = origins[node].split("://")[1].split(":")[0]
+            fixtures[node] = {}
+            for protocol, kind in (("rtmp", socket.SOCK_STREAM), ("srt", socket.SOCK_DGRAM)):
+                reservation = sockets.enter_context(socket.socket(socket.AF_INET, kind))
+                reservation.bind((address, 0))
+                fixtures[node][protocol] = f"{address}:{reservation.getsockname()[1]}"
+    return fixtures
 
 
 def eventually(check, description, seconds=30):
@@ -139,7 +157,7 @@ class Link:
 
 
 class Node:
-    def __init__(self, binary, root, node, api, options):
+    def __init__(self, binary, root, node, api, options, transports):
         self.id, self.api, self.binary = node, api, binary
         self.directory = root / f"node-{node}"
         self.directory.mkdir()
@@ -147,6 +165,7 @@ class Node:
         self.options.write_text(json.dumps(options))
         self.process = None
         self.token = None
+        self.transports = transports
 
     def start(self):
         environment = {
@@ -167,6 +186,18 @@ class Node:
             for name in ("FFMPEG", "FFPROBE"):
                 if override := os.environ.get(f"CASTVANE_TEST_{name}"):
                     environment[f"CORE_{name}_BINARY"] = override
+        if self.transports:
+            environment["CORE_PROCESS_SECRET_FIXTURE_SRT_PASSPHRASE"] = SRT_PASSPHRASE
+            for protocol, token in TRANSPORT_TOKENS.items():
+                environment[f"CORE_PROCESS_SECRET_FIXTURE_{protocol.upper()}"] = token
+            if self.id in self.transports:
+                environment["CORE_MEDIA_TRANSPORT_BINARY"] = os.environ["PHASE3_MEDIAMTX_BINARY"]
+                environment["CORE_SRT_PASSPHRASE"] = SRT_PASSPHRASE
+                for protocol, address in self.transports[self.id].items():
+                    service = f"CORE_{protocol.upper()}"
+                    environment[f"{service}_ENABLE"] = "true"
+                    environment[f"{service}_ADDRESS"] = address
+                    environment[f"{service}_TOKEN"] = TRANSPORT_TOKENS[protocol]
         with (self.directory / "output.log").open("ab") as log:
             self.process = subprocess.Popen([self.binary], cwd=self.directory, env=environment,
                                             stdout=log, stderr=log)
@@ -192,7 +223,7 @@ class Node:
                 self.process.wait()
                 raise
 
-    def request(self, method, path, payload=None, *, auth=True, timeout=6):
+    def request(self, method, path, payload=None, *, auth=True, timeout=6, include_headers=False):
         connection = HTTPConnection("127.0.0.1", self.api, timeout=timeout)
         headers = {}
         if auth and self.token:
@@ -208,7 +239,7 @@ class Node:
             data = result.read(262144)
             if data and result.headers.get_content_type() == "application/json":
                 data = json.loads(data)
-            return result.status, data
+            return (result.status, data, result.headers) if include_headers else (result.status, data)
         finally:
             connection.close()
 
@@ -334,7 +365,7 @@ def fixture_playback(root):
         yield origins, certificate
 
 
-def verify_process_references(leader, consumer, root, origins, certificate):
+def verify_process_references(leader, consumer, ingress, root, origins, certificate):
     url = origins[4] + "/cluster-source.m3u8"
     try:
         source = {
@@ -357,6 +388,10 @@ def verify_process_references(leader, consumer, root, origins, certificate):
         leader.call("POST", "/process", sink, expected=400)
         leader.call("POST", "/process", {**source, "shared_outputs": {"hls": "http://127.0.0.1/feed"}},
                     expected=400)
+        legacy_url = "/hls/live.stream.m3u8"
+        eventually(lambda: ingress.request("GET", legacy_url, auth=False)[0] == 404,
+                   "legacy playback did not return 404 for an unknown process")
+        leader.call("POST", "/alias", {"pattern": "^/legacy-live.m3u8$", "target": legacy_url})
         leader.call("POST", "/process", source)
         assert leader.call("GET", "/process/shared-source")["shared_outputs"] == {"hls": url}
         leader.call("POST", "/process", sink)
@@ -370,6 +405,27 @@ def verify_process_references(leader, consumer, root, origins, certificate):
         status, state = consumer.request("GET", state_path)
         assert status == 200 and state["pid"] > 0
         previous_pid = state["pid"]
+        def redirected(node):
+            status, body, headers = ingress.request(
+                "HEAD", legacy_url + "?filename=stream.m3u8&token=must-not-be-forwarded",
+                auth=False, include_headers=True)
+            return (status == 307 and not body
+                    and headers["Location"] == origins[node] + "/cluster-source.m3u8?filename=stream.m3u8"
+                    and headers["Cache-Control"] == "no-store"
+                    and headers["Referrer-Policy"] == "no-referrer")
+        eventually(lambda: redirected(4), "legacy HEAD did not redirect to the initial worker")
+        status, _, headers = ingress.request("GET", legacy_url, auth=False, include_headers=True)
+        assert status == 307 and headers["Location"] == url
+        eventually(lambda: ingress.request("GET", "/legacy-live.m3u8", auth=False)[0] == 307,
+                   "legacy alias did not resolve to the configured playback route")
+        connection = HTTPSConnection(context=ssl.create_default_context(cafile=str(certificate)),
+                                     host=origins[4].split("://")[1])
+        try:
+            connection.request("GET", "/cluster-source.m3u8")
+            response = connection.getresponse()
+            assert response.status == 200 and response.read().startswith(b"#EXTM3U")
+        finally:
+            connection.close()
 
         leader.call("PUT", "/process/shared-source", {"shared_outputs": {}})
         assert "shared_outputs" not in leader.call("GET", "/process/shared-source")
@@ -398,7 +454,10 @@ def verify_process_references(leader, consumer, root, origins, certificate):
         status, config = consumer.request("GET", "/api/v3/process/shared-sink/config")
         assert status == 200 and config["input"][0]["address"] == origins[3] + "/cluster-source.m3u8"
         assert (root / "node-3/media/cluster-source.m3u8").is_file()
+        eventually(lambda: redirected(3), "legacy playback did not follow producer relocation")
         leader.call("PUT", "/process/shared-source/command", {"command": "stop"})
+        eventually(lambda: ingress.request("GET", legacy_url, auth=False)[0] == 503,
+                   "legacy playback still redirects after producer stop")
         eventually(lambda: consumer.request("GET", state_path)[0] == 404,
                    "consumer did not stop when the producer stopped")
         leader.call("PUT", "/process/shared-sink/command", {"command": "stop"})
@@ -406,6 +465,7 @@ def verify_process_references(leader, consumer, root, origins, certificate):
             eventually(lambda: leader.call("GET", f"/process/{name}")["assignment"] is None,
                        f"{name} lease was not cleared")
             leader.call("DELETE", f"/process/{name}")
+        leader.call("DELETE", "/alias/rule?pattern=%5E%2Flegacy-live.m3u8%24")
         print("Cross-node HLS followed the discovered HTTPS reader after relocation and stopped when fenced.", flush=True)
     except AssertionError:
         for name in ("shared-source", "shared-sink"):
@@ -413,6 +473,80 @@ def verify_process_references(leader, consumer, root, origins, certificate):
                 status, payload = leader.request("GET", f"/api/v3/cluster/process/{name}/{resource}")
                 print(f"{name} {resource} ({status}): {str(payload)[-4000:]}", flush=True)
         raise
+
+
+def verify_transport_readers(leader, consumer):
+    for protocol, muxer, codec in (("rtmp", "flv", "libx264"), ("srt", "mpegts", "mpeg2video")):
+        source_id = f"{protocol}-source"
+        sink_id = f"{protocol}-sink"
+        leader.call("POST", "/process", {
+            "id": source_id, "autostart": True, "placement": {"node": 4},
+            "input": [{"id": "test", "address": "testsrc2=size=128x72:rate=25",
+                       "options": ["-re", "-f", "lavfi"]}],
+            "output": [{"id": "feed", "address": f"{{{protocol},name=cluster-{protocol}}}",
+                        "options": ["-threads", "1", "-c:v", codec, "-g", "25", "-f", muxer]}],
+        })
+        reference = f"#{source_id}:output=feed:source={protocol}"
+        leader.call("POST", "/process", {
+            "id": sink_id, "autostart": True, "placement": {"node": consumer.id},
+            "reconnect": True, "reconnect_delay_seconds": 1, "reconnect_max_retries": 30,
+            "input": [{"id": "feed", "address": reference}],
+            "output": [{"id": "decoded", "address": "-", "options": ["-threads", "1", "-f", "null"]}],
+        })
+        try:
+            def running():
+                return media_running(leader, consumer.id, sink_id)
+            eventually(running, f"consumer did not decode authenticated {protocol.upper()} on node 4")
+            path = f"/api/v3/process/{sink_id}/state"
+            previous_pid = consumer.request("GET", path)[1]["pid"]
+            leader.call("PUT", "/reallocation", {"id": source_id, "node": 3})
+            eventually(lambda: media_running(leader, 3, source_id), f"{protocol.upper()} producer did not relocate")
+            def replaced():
+                status, state = consumer.request("GET", path)
+                return status == 200 and state["pid"] != previous_pid and running()
+            eventually(replaced, f"consumer did not follow authenticated {protocol.upper()} to node 3")
+            assert leader.call("GET", f"/process/{sink_id}/config")["input"][0]["address"] == reference
+            for identifier in (source_id, sink_id):
+                status, report = leader.request("GET", f"/api/v3/cluster/process/{identifier}/report")
+                assert status == 200 and all(secret not in json.dumps(report)
+                                             for secret in (TRANSPORT_TOKENS[protocol], SRT_PASSPHRASE))
+            leader.call("PUT", f"/process/{source_id}/command", {"command": "stop"})
+            eventually(lambda: consumer.request("GET", path)[0] == 404,
+                       f"consumer kept running after the {protocol.upper()} producer stopped")
+            leader.call("PUT", f"/process/{sink_id}/command", {"command": "stop"})
+            for identifier in (sink_id, source_id):
+                eventually(lambda: leader.call("GET", f"/process/{identifier}")["assignment"] is None,
+                           f"{identifier} lease was not cleared")
+                leader.call("DELETE", f"/process/{identifier}")
+        except AssertionError:
+            for identifier in (source_id, sink_id):
+                _, report = leader.request("GET", f"/api/v3/cluster/process/{identifier}/report")
+                print(f"{identifier} report: {str(report)[-2000:]}", flush=True)
+            raise
+        print(f"Authenticated {protocol.upper()} readers decoded across workers and followed relocation.", flush=True)
+
+
+def verify_zone_routing(leader, fixture):
+    leader.call("POST", "/zone", {"id": "zone-west", "limits": {}})
+    leader.call("POST", "/zone", {"id": "zone-east", "limits": {}})
+    job = "zone-fixture"
+    leader.call("POST", "/process", {**fixture, "id": job, "zone": "zone-west", "placement": {}})
+    eventually(lambda: media_running(leader, 4, job), "process zone did not select the west worker")
+    preview = leader.call("PUT", "/reallocation", {"id": job, "node": 3, "dry_run": True})
+    assert preview["eligible_nodes"] == []
+    leader.call("PUT", "/reallocation", {"id": job, "node": 3}, expected=409)
+    leader.call("PUT", "/reallocation", [
+        {"target_node_id": "3", "process_ids": [{"id": job}]},
+    ], expected=409)
+    leader.call("PUT", f"/process/{job}", {"zone": "zone-east"})
+    eventually(lambda: media_running(leader, 3, job), "zone edit did not move the process to the east worker")
+    leader.call("PUT", f"/process/{job}", {"placement": {"zone": "zone-west"}})
+    eventually(lambda: media_running(leader, 4, job), "explicit placement zone did not take precedence")
+    leader.call("PUT", f"/process/{job}/command", {"command": "stop"})
+    eventually(lambda: leader.call("GET", f"/process/{job}")["assignment"] is None,
+               "zone test lease was not cleared")
+    leader.call("DELETE", f"/process/{job}")
+    print("Process zones constrained assignments and relocation; placement.zone took precedence.", flush=True)
 
 
 def verify_placement_groups(leader, fixture, link_to_worker):
@@ -676,6 +810,20 @@ def exercise(binary, root, origins, certificate, upgrade_from=None, go_reference
     api_ports, raft_ports, expired_port = assigned_ports[:4], assigned_ports[4:8], assigned_ports[8]
     links = {(source, destination): Link(port)
              for source in ids for destination, port in zip(ids, raft_ports)}
+    transports = transport_fixture(origins)
+
+    def configure_readers(options):
+        options["playback_routes"] = {"/hls/live.stream.m3u8": {"process": "shared-source", "output": "hls"}}
+        for node, listeners in transports.items():
+            peer = options["peers"][str(node)]
+            for protocol, listener in listeners.items():
+                peer[f"{protocol}_reader"] = {
+                    "origin": f"{protocol}://{listener}",
+                    "token_secret": f"FIXTURE_{protocol.upper()}",
+                }
+                if protocol == "srt":
+                    peer["srt_reader"]["passphrase_secret"] = "FIXTURE_SRT_PASSPHRASE"
+        return options
 
     def peer_list(source):
         peers = {
@@ -683,6 +831,7 @@ def exercise(binary, root, origins, certificate, upgrade_from=None, go_reference
                    "certificate": str(root / f"{node}.pem"),
                    "playback_origin": origins.get(node, f"https://worker-{node}.example.test"),
                    "node": {"name": f"node-{node}", "role": {1: "control", 4: "worker"}.get(node, "combined"),
+                            "zones": {3: ["zone-east"], 4: ["zone-west"]}.get(node, []),
                             "labels": {"failure_domain": "rack-b" if node == 4 else "rack-a"}}}
             for node in ids
         }
@@ -696,14 +845,14 @@ def exercise(binary, root, origins, certificate, upgrade_from=None, go_reference
         peers["5"]["enrollment_expires_at"] = "2000-01-01T00:00:00Z"
 
     cohort = {
-        node: Node(upgrade_from or binary, root, node, api, {
+        node: Node(upgrade_from or binary, root, node, api, (configure_readers if upgrade_from is None else dict)({
             "cluster": "fixture", "id": node, "bind": f"127.0.0.1:{raft}", "lease_ms": 8000,
             "peers": peer_list(node), "bootstrap": [1, 2, 3] if node == 1 else [],
             "certificate": str(root / f"{node}.pem"), "private_key": str(root / f"{node}.key"),
             "ca": str(root / "ca.pem"),
             **({"gpu_sessions": {GPU_FIXTURE: {"encode": 1}}}
                if node == 4 and upgrade_from is None else {}),
-        })
+        }), transports)
         for node, api, raft in zip(ids, api_ports, raft_ports)
     }
 
@@ -735,6 +884,7 @@ def exercise(binary, root, origins, certificate, upgrade_from=None, go_reference
                 member.binary = binary
                 options = json.loads(member.options.read_text())
                 set_enrollment_windows(options["peers"])
+                configure_readers(options)
                 if voter == 4:
                     options["gpu_sessions"] = {GPU_FIXTURE: {"encode": 1}}
                 member.options.write_text(json.dumps(options))
@@ -990,7 +1140,11 @@ def exercise(binary, root, origins, certificate, upgrade_from=None, go_reference
         }
         verify_placement_groups(leader_node, video_config, links[leader_node.id, 4])
         verify_gpu_reservations(leader_node)
-        verify_process_references(leader_node, cohort[2], worker.directory.parent, origins, certificate)
+        ingress = cohort[1 if leader_node.id != 1 else 2]
+        verify_process_references(leader_node, cohort[2], ingress, worker.directory.parent, origins, certificate)
+        verify_zone_routing(leader_node, video_config)
+        if transports:
+            verify_transport_readers(leader_node, cohort[2])
         started = time.monotonic()
         leader_node.call("POST", "/process", video_config)
         original = eventually(lambda: media_running(leader_node, 4), "learner never ran FFmpeg")

@@ -92,3 +92,6 @@ if [[ -z "${CASTVANE_TEST_FFMPEG:-}" || -z "${CASTVANE_TEST_FFPROBE:-}" ]]; then
     test_args+=(--skip castvane_ffmpeg_playout_switches_sources_without_restarting)
 fi
 cargo test --locked --test media -- "${test_args[@]}"
+if [[ $# -gt 0 ]]; then
+    python3 scripts/test-cluster.py "$1"
+fi

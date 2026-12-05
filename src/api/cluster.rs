@@ -185,6 +185,10 @@ impl From<Failure> for ApiError {
                 StatusCode::CONFLICT,
                 "all cluster members must be reachable and support cluster process references",
             ),
+            Failure::ZoneRoutingUpgrade => Self::Http(
+                StatusCode::CONFLICT,
+                "all cluster members must be reachable and support automatic zone routing",
+            ),
             Failure::InvalidReferences => {
                 Self::bad_request("invalid process reference graph or shared output")
             }
@@ -1173,6 +1177,12 @@ async fn relocate(
             "eligible_nodes":eligible_nodes
         })));
     }
+    if relocation
+        .node
+        .is_some_and(|node| !state.relocation_zone_allows(&job, node))
+    {
+        return Err(Failure::Conflict.into());
+    }
     let _ = save_job(cluster, relocation.id, job, record.revision).await?;
     Ok(Json(json!("OK")))
 }
@@ -1235,6 +1245,9 @@ async fn relocate_legacy(cluster: &Cluster, groups: Vec<LegacyRelocation>) -> Re
             job.requirements.node = previous;
         }
         if job.requirements.node != target {
+            if target.is_some_and(|node| !state.relocation_zone_allows(&job, node)) {
+                return Err(Failure::Conflict.into());
+            }
             job.requirements.node = target;
             changes.push(job_update(id, job, record.revision, false));
         }
@@ -1584,25 +1597,8 @@ async fn probe_configuration(
 
 async fn playback(State(app): StateArg, Extension(actor): Actor, Path(id): Path<String>) -> Reply {
     let cluster = authorized(&app, &actor)?;
-    let (_, job) = find_job(cluster, &id).await?;
-    let lease = job.assignment.ok_or(Failure::Unavailable)?;
-    let observed = cluster
-        .report(lease.node)
-        .await
-        .ok_or(Failure::Unavailable)?;
-    if observed
-        .runtime
-        .get(&id)
-        .is_none_or(|runtime| runtime.epoch != lease.epoch || runtime.state != "running")
-    {
-        return Err(Failure::Unavailable.into());
-    }
-    let origin = cluster
-        .peers
-        .get(&lease.node)
-        .and_then(|peer| peer.playback_origin.as_ref())
-        .ok_or(Failure::Missing)?;
+    let (node, epoch, origin) = cluster.playback_node(&id).await?;
     Ok(Json(
-        json!({"node":lease.node,"epoch":lease.epoch,"http_origin":origin}),
+        json!({"node":node,"epoch":epoch,"http_origin":origin}),
     ))
 }

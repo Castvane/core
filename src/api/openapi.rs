@@ -1128,6 +1128,23 @@ fn cluster_paths(spec: &mut Value) {
         "content":schema_content("ClusterNodeVersion")
     });
 
+    spec["components"]["schemas"]["ClusterPlayback"] = json!({
+        "type":"object","required":["node","epoch","http_origin"],
+        "properties":{
+            "node":{"type":"integer","minimum":1},
+            "epoch":{"type":"integer","minimum":1},
+            "http_origin":{"type":"string","format":"uri"}
+        }
+    });
+    let playback = &mut spec["paths"]["/api/v3/cluster/process/{id}/playback"]["get"];
+    playback["description"] = json!(
+        "Read the HTTPS playback origin of the current running worker after a quorum-backed read. A process, worker origin, or current running owner may be unavailable."
+    );
+    playback["responses"]["200"] = json!({
+        "description":"Running owner, lease epoch, and configured HTTPS playback origin",
+        "content":schema_content("ClusterPlayback")
+    });
+
     let enroll = &mut spec["paths"]["/api/v3/cluster/node/{id}"]["post"];
     enroll["description"] = json!(
         "Enroll a preprovisioned peer as a learner. A new enrollment must start before its configured deadline. Requires an administrator on the leader with quorum."

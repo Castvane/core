@@ -194,6 +194,17 @@ pub struct Job {
 }
 
 impl Job {
+    fn placement_zone(&self, zone_routing: bool) -> &str {
+        if self.requirements.zone.is_empty() && zone_routing {
+            self.config["zone"]
+                .as_str()
+                .filter(|zone| *zone != "$default")
+                .unwrap_or_default()
+        } else {
+            &self.requirements.zone
+        }
+    }
+
     pub(crate) fn has_cluster_references(&self) -> bool {
         !self.shared_outputs.is_empty() || super::references::has_references(&self.config)
     }
@@ -217,6 +228,7 @@ pub struct Assignment {
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub enum Action {
+    EnableZoneRouting,
     ConfigureReferences {
         key: String,
         value: Value,
@@ -344,9 +356,33 @@ pub struct Data {
     pub gpu_sessions_used: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub process_references_used: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub zone_routing: bool,
 }
 
 impl Data {
+    pub(super) fn needs_zone_routing(&self) -> bool {
+        !self.zone_routing
+            && self.records(Collection::Process).any(|(_, record)| {
+                record.value["config"]["zone"]
+                    .as_str()
+                    .is_some_and(|zone| !zone.is_empty() && zone != "$default")
+                    && record.value["requirements"]["zone"]
+                        .as_str()
+                        .unwrap_or_default()
+                        .is_empty()
+            })
+    }
+
+    pub(crate) fn relocation_zone_allows(&self, job: &Job, id: u64) -> bool {
+        let zone = job.placement_zone(true);
+        !self.zone_routing
+            || zone.is_empty()
+            || self
+                .get(Collection::Node, &id.to_string())
+                .and_then(|record| serde_json::from_value::<Node>(record.value.clone()).ok())
+                .is_some_and(|node| node.zones.contains(zone))
+    }
     pub fn records(&self, collection: Collection) -> impl Iterator<Item = (&String, &Record)> {
         self.collections.get(&collection).into_iter().flatten()
     }
@@ -406,7 +442,7 @@ impl Data {
         else {
             return false;
         };
-        if !eligible(id, &node, &job.requirements, require_pin) {
+        if !eligible(id, &node, job, require_pin, self.zone_routing) {
             return false;
         }
         let affinity_group = job.requirements.affinity.as_deref();
@@ -501,6 +537,9 @@ impl Data {
 
     fn mutate(&mut self, revision: u64, action: &Action) -> Applied {
         match action {
+            Action::EnableZoneRouting => {
+                self.zone_routing = true;
+            }
             Action::ConfigureReferences {
                 key,
                 value,
@@ -803,7 +842,7 @@ impl Data {
                 let Ok(mut job) = serde_json::from_value::<Job>(record.value.clone()) else {
                     return Applied::Invalid;
                 };
-                if job.requirements.has_groups()
+                if (job.requirements.has_groups() || self.zone_routing)
                     && !self.placement_allows(key, &job, *destination, *now_ms)
                 {
                     return Applied::Conflict;
@@ -927,12 +966,14 @@ impl Data {
     }
 }
 
-fn eligible(id: u64, node: &Node, request: &Requirements, require_pin: bool) -> bool {
+fn eligible(id: u64, node: &Node, job: &Job, require_pin: bool, zone_routing: bool) -> bool {
+    let request = &job.requirements;
+    let zone = job.placement_zone(zone_routing);
     node.role.runs_media()
         && !node.disabled
         && !node.draining
         && (!require_pin || request.node.is_none_or(|required| required == id))
-        && (request.zone.is_empty() || node.zones.contains(&request.zone))
+        && (zone.is_empty() || node.zones.contains(zone))
         && request
             .labels
             .iter()
@@ -955,6 +996,40 @@ mod tests {
 
     fn apply(data: &mut Data, index: u64, action: Action) -> Applied {
         data.apply(index, &Command { version: 1, action })
+    }
+
+    #[test]
+    fn legacy_process_zones_filter_placement_unless_overridden() {
+        let west = Node {
+            zones: BTreeSet::from(["west".into()]),
+            ..Node::default()
+        };
+        let east = Node {
+            zones: BTreeSet::from(["east".into()]),
+            ..Node::default()
+        };
+        let mut job: Job =
+            serde_json::from_value(serde_json::json!({"config":{"zone":"west"}})).unwrap();
+        assert!(eligible(2, &east, &job, true, false));
+        assert!(eligible(1, &west, &job, true, true));
+        assert!(!eligible(2, &east, &job, true, true));
+        job.requirements.zone = "east".into();
+        assert!(!eligible(1, &west, &job, false, false));
+        assert!(!eligible(1, &west, &job, false, true));
+        assert!(eligible(2, &east, &job, false, true));
+        job.requirements.zone.clear();
+        job.config["zone"] = "$default".into();
+        assert!(eligible(1, &west, &job, true, true));
+        assert!(eligible(2, &east, &job, true, true));
+
+        let mut state: Data = serde_json::from_str(r#"{"collections":{},"locks":{}}"#).unwrap();
+        assert!(!state.zone_routing);
+        assert!(matches!(
+            apply(&mut state, 1, Action::EnableZoneRouting),
+            Applied::Updated(1)
+        ));
+        let restored: Data = serde_json::from_value(serde_json::to_value(state).unwrap()).unwrap();
+        assert!(restored.zone_routing);
     }
 
     #[test]

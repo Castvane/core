@@ -3,6 +3,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
+use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use regex::Regex;
 use serde_json::Value;
 
@@ -764,6 +765,15 @@ impl Expansion<'_> {
                     let (kind, key) = name
                         .split_once(':')
                         .ok_or(Error::Invalid("invalid placeholder"))?;
+                    let (key, encoding) = if kind == "secret" {
+                        match key.split_once(':') {
+                            Some(("urlencoded", key)) => (key, Some("urlencoded")),
+                            Some(("base64url", key)) => (key, Some("base64url")),
+                            _ => (key, None),
+                        }
+                    } else {
+                        (key, None)
+                    };
                     let prefix = if kind == "env" {
                         "CORE_PROCESS_VALUE_"
                     } else {
@@ -777,7 +787,21 @@ impl Expansion<'_> {
                     if kind == "secret" {
                         self.secrets.push(value.clone());
                     }
-                    result.push_str(value);
+                    if let Some(encoding) = encoding {
+                        let escaped = if encoding == "urlencoded" {
+                            percent_encoding::utf8_percent_encode(
+                                value,
+                                percent_encoding::NON_ALPHANUMERIC,
+                            )
+                            .to_string()
+                        } else {
+                            URL_SAFE_NO_PAD.encode(value)
+                        };
+                        self.secrets.push(escaped.clone());
+                        result.push_str(&escaped);
+                    } else {
+                        result.push_str(value);
+                    }
                 }
                 _ => return Err(Error::Invalid("unrecognized FFmpeg placeholder")),
             }
@@ -829,6 +853,11 @@ impl Expansion<'_> {
                 return Err(Error::Invalid("invalid option size"));
             }
             if let Some(previous) = next_value {
+                if strict && previous == "tls_verify" && value != "1" {
+                    return Err(Error::Invalid(
+                        "TLS verification is required by access policy",
+                    ));
+                }
                 if value.starts_with('-')
                     && value != "-"
                     && value.parse::<f64>().is_err()
@@ -971,6 +1000,7 @@ fn policy_option(flag: &str) -> bool {
             | "g"
             | "maxrate"
             | "bufsize"
+            | "tls_verify"
     )
 }
 
@@ -1136,13 +1166,20 @@ mod tests {
         overrides
             .values
             .insert("CORE_PROCESS_SECRET_SAMPLE".into(), "fixture-secret".into());
+        overrides
+            .values
+            .insert("CORE_PROCESS_SECRET_RESERVED".into(), "sign+&:".into());
         let options =
             Options::from_document(&crate::config::defaults().unwrap(), &overrides).unwrap();
         let config = Config {
             id: "test".into(),
             inputs: vec![Endpoint {
                 id: "source".into(),
-                address: "https://example.test/video?token={secret:SAMPLE}".into(),
+                address: concat!(
+                    "https://example.test/video?encoded={secret:urlencoded:RESERVED}",
+                    "&native={secret:base64url:RESERVED}&token={secret:SAMPLE}"
+                )
+                .into(),
                 options: vec![
                     "-headers".into(),
                     "Authorization: Bearer fixture-header-secret".into(),
@@ -1165,6 +1202,16 @@ mod tests {
                 .args
                 .iter()
                 .any(|arg| arg.ends_with("token=fixture-secret"))
+        );
+        assert!(
+            command
+                .args
+                .iter()
+                .any(|arg| arg.contains("encoded=sign%2B%26%3A&native=c2lnbismOg"))
+        );
+        assert_eq!(
+            command.redactor.clean("sign+&: sign%2B%26%3A c2lnbismOg"),
+            "[redacted] [redacted] [redacted]"
         );
         assert!(
             command.display.iter().all(

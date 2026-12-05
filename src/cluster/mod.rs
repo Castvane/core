@@ -2,6 +2,7 @@ pub(crate) mod diagnostics;
 pub(crate) mod files;
 pub mod model;
 mod network;
+mod playback;
 mod references;
 mod storage;
 pub(crate) mod work;
@@ -59,6 +60,8 @@ pub struct Settings {
     pub rebalance: Option<Rebalance>,
     #[serde(default)]
     pub gpu_sessions: BTreeMap<String, CodecSessions>,
+    #[serde(default)]
+    playback_routes: BTreeMap<String, playback::Route>,
 }
 
 #[derive(Deserialize)]
@@ -96,6 +99,8 @@ impl Rebalance {
 pub struct PeerConfig {
     address: String,
     playback_origin: Option<String>,
+    rtmp_reader: Option<references::TransportReader>,
+    srt_reader: Option<references::TransportReader>,
     certificate: PathBuf,
     next_certificate: Option<PathBuf>,
     enrollment_expires_at: Option<String>,
@@ -106,6 +111,8 @@ pub struct PeerConfig {
 pub struct Peer {
     pub address: String,
     pub playback_origin: Option<String>,
+    rtmp_reader: Option<references::TransportReader>,
+    srt_reader: Option<references::TransportReader>,
     enrollment_expires_at: Option<OffsetDateTime>,
     pub node: Node,
 }
@@ -120,6 +127,8 @@ pub struct Cluster {
     network: Network,
     telemetry: work::SharedTelemetry,
     file_listings: Semaphore,
+    playback_routes: BTreeMap<String, playback::Route>,
+    playback_slots: Semaphore,
     topology: Mutex<()>,
     tls_reload: Mutex<()>,
     settings_file: PathBuf,
@@ -146,6 +155,23 @@ impl Settings {
         let settings: Self = serde_json::from_slice(&bounded_file(path).await?)?;
         if !model::valid_gpu_sessions(&settings.gpu_sessions) {
             return Err("invalid cluster gpu_sessions limits".into());
+        }
+        if settings.playback_routes.len() > 256
+            || settings
+                .playback_routes
+                .iter()
+                .any(|(path, route)| !route.valid(path))
+            || settings.peers.values().any(|peer| {
+                peer.rtmp_reader
+                    .as_ref()
+                    .is_some_and(|reader| !reader.valid("rtmp"))
+                    || peer
+                        .srt_reader
+                        .as_ref()
+                        .is_some_and(|reader| !reader.valid("srt"))
+            })
+        {
+            return Err("invalid cluster playback routes or transport reader configuration".into());
         }
         if !valid_key(&settings.cluster)
             || !(8000..=30000).contains(&settings.lease_ms)
@@ -278,6 +304,8 @@ impl Cluster {
                     address: address.to_string().trim_end_matches('/').into(),
                     playback_origin: playback_origin
                         .map(|origin| origin.origin().ascii_serialization()),
+                    rtmp_reader: peer.rtmp_reader,
+                    srt_reader: peer.srt_reader,
                     enrollment_expires_at,
                     node: peer.node,
                 },
@@ -358,6 +386,8 @@ impl Cluster {
             network,
             telemetry,
             file_listings: Semaphore::new(4),
+            playback_routes: settings.playback_routes,
+            playback_slots: Semaphore::new(16),
             topology: Mutex::new(()),
             tls_reload: Mutex::new(()),
             settings_file,
@@ -729,6 +759,10 @@ impl Cluster {
             self.require_placement_feature(members, PlacementFeature::ProcessReferences)
                 .await?;
         }
+        if state.zone_routing {
+            self.require_placement_feature(members, PlacementFeature::ZoneRouting)
+                .await?;
+        }
         Ok(())
     }
 
@@ -751,6 +785,7 @@ impl Cluster {
                     PlacementFeature::CancelRelocation => Failure::RelocationUpgrade,
                     PlacementFeature::GpuSessions => Failure::GpuSessionsUpgrade,
                     PlacementFeature::ProcessReferences => Failure::ProcessReferencesUpgrade,
+                    PlacementFeature::ZoneRouting => Failure::ZoneRoutingUpgrade,
                 });
             }
         }
@@ -992,6 +1027,7 @@ pub enum Failure {
     RelocationUpgrade,
     GpuSessionsUpgrade,
     ProcessReferencesUpgrade,
+    ZoneRoutingUpgrade,
     InvalidReferences,
     Full,
     Unavailable,

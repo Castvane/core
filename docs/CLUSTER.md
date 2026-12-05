@@ -39,7 +39,7 @@ To reproduce the local four-node deployment with generated TLS material and real
 2. Create jobs through POST /api/v3/cluster/process with a unique ID and FFmpeg configuration. Set autostart or issue a start command. The creation response reports the committed definition. Check the state route for actual worker progress.
 3. Set a required numeric worker with placement.node, an optional preference with placement.preferred, or constraints through placement.zone, placement.labels, placement.protocols, placement.storage and placement.encoders. The reservation model uses millicores and bytes. FFmpeg CPU and memory limits also contribute to the reservation.
 4. Request a specific destination through PUT /api/v3/cluster/reallocation with a body such as {"id":"stream","node":2}. A null node clears the required destination. To drain a member, set draining to true on its state route. Stop a process and wait for its reservation to clear before deleting its definition.
-5. Administer the files on the assigned node through the node filesystem routes. Uploads through those routes are capped at 1 MiB. Play media on the assigned worker or use a shared object-storage mount. Set a peer playback_origin to expose its HTTPS origin through the process playback discovery route. The route confirms the running worker and epoch before returning that origin. Disk and memory files remain local to the node that wrote them.
+5. Administer the files on the assigned node through the node filesystem routes. Uploads through those routes are capped at 1 MiB. Play media on the assigned worker or use a shared object-storage mount. Set a peer `playback_origin` to expose its HTTPS origin through the process playback discovery route. The route confirms the running worker and epoch before returning that origin. See [legacy public playback paths](#legacy-public-playback-paths) to keep an existing player URL when a process moves. Disk and memory files remain local to the node that wrote them.
 
 Advertise verified hardware encoders through the node.hardware_encoders setting. Workers check visible GPU inventory and FFmpeg's compiled encoder list before advertising them. Specify GPU memory by discovered device identifier under placement.capacity.gpu_memory. Validate the actual device and encoder with the intended FFmpeg command on each hardware target.
 
@@ -87,7 +87,38 @@ For automatic discovery, set `playback_origin` to an HTTPS origin that serves ea
 
 An explicit `shared_outputs` entry takes precedence. Use it for dynamic filenames, tee outputs, remote mounts and transport endpoints that have a separate reader URL. Provide reachable media delivery for every eligible producer worker. Use a shared reader URL that continues to serve the correct output after relocation.
 
+For worker-local RTMP and SRT, configure reader origins under each eligible producer's peer entry in the local cluster settings. For RTMP, include the worker's application prefix if it has one. SRT requires an explicit UDP port. The origin must be reachable from consumer workers and contain no credentials.
+
+```json
+{
+  "rtmp_reader": {"origin": "rtmps://worker4.example.test:1936/live", "token_secret": "WORKER4_RTMP"},
+  "srt_reader": {"origin": "srt://worker4.example.test:8890", "token_secret": "WORKER4_SRT", "passphrase_secret": "WORKER4_SRT_PASSPHRASE"}
+}
+```
+
+Use static output addresses such as `{rtmp,name=news}`, `{rtmp}/news`, `{srt,name=news}`, or `{srt}/news`. A bare `{srt}` uses the output ID. Core includes the producer domain in each channel. RTMPS verifies the worker's certificate. SRT connects in caller mode with a read Stream ID. Configure the relevant raw values as `CORE_PROCESS_SECRET_WORKER4_RTMP`, `CORE_PROCESS_SECRET_WORKER4_SRT`, and `CORE_PROCESS_SECRET_WORKER4_SRT_PASSPHRASE` on consumer workers. Omit references for credentials the publisher endpoint does not require. Core resolves and encodes credentials when starting FFmpeg. Use the same values the target worker expects. Only secret names are stored in the local cluster settings. Credentials stay out of Raft and FFmpeg reports. Worker settings and environment changes take effect after restart. Each worker's FFmpeg input access policy must allow its reader URLs.
+
 Upgrade every cluster member before creating or editing reference configurations. Configuration requests reject missing processes or outputs, mismatched domains and dependency cycles. New members must support the feature after a reference configuration command has entered the Raft log. A downgrade requires restoring an earlier backup into an isolated cluster.
+
+### Automatic zone routing
+
+Create a zone through the cluster zone API and list it under `peers.<id>.node.zones` for eligible workers when provisioning them. A process with that `zone` uses those workers automatically. An explicit `placement.zone` takes precedence. An empty zone or the implicit `$default` zone is unrestricted. A job waits when no eligible worker can take it. Changing a process zone fences any incompatible lease before it can run elsewhere.
+
+The leader activates automatic zone routing when a process needs it and every admitted member supports it. During a rolling upgrade, existing placement behavior continues until the leader commits activation. Inspect current placements for jobs that already have a legacy zone. After activation, new members must support zone routing. To downgrade, restore a backup from before activation into an isolated cluster.
+
+### Legacy public playback paths
+
+Set `playback_routes` in the local cluster settings on public ingress nodes. Each exact path maps to one process and one static disk or memory output. Legacy aliases can also resolve to a configured path.
+
+```json
+{
+  "playback_routes": {
+    "/hls/live.stream.m3u8": {"process": "news", "output": "playlist"}
+  }
+}
+```
+
+GET and HEAD return a temporary `307` with `Cache-Control: no-store` to the current running worker's HTTPS URL. The path follows ownership after relocation and resolves from followers with a quorum-backed read fence. Core returns `503` while the process has no confirmed running owner and `404` for a missing process, origin, or supported output. If a local worker already owns the output at the requested path, it serves the file directly. Configure worker origins to serve their own physical media paths, including any relative HLS or DASH segments. Keep the route public and opt in only for public outputs. The destination worker applies its own media access policy. Core forwards the optional `filename` parameter and leaves credentials and viewer session identifiers out of `Location`. Changes require a restart.
 
 ### Placement groups
 

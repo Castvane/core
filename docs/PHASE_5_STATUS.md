@@ -22,7 +22,9 @@ Administrators can cancel a pending manual or automatic relocation using its pro
 
 Workers can advertise per-device encode and decode session limits. The scheduler accounts for explicitly declared GPU sessions alongside existing resource reservations. A worker without the requested visible device and configured slots is ineligible. Driver enforcement and physical GPU acceptance are separate. [GPU session configuration](CLUSTER.md#reserve-hardware-codec-sessions)
 
-Cross-node references support explicit HTTP, HTTPS, RTMP and RTMPS reader URLs per producer output. Static disk and memory outputs can also use an HTTPS reader derived from the assigned worker's configured playback origin. A consumer's worker uses the dependency chain's earliest lease deadline and replaces its execution when producer ownership changes. The four-node fixture exercises HLS decoding with explicit and discovered readers, relocation between HTTPS origins, and stopping a producer. [Cross-node references](CLUSTER.md#connect-jobs-across-workers)
+Cross-node references support explicit HTTP, HTTPS, RTMP and RTMPS reader URLs per producer output. Core also discovers readers for static disk, memory, RTMP, RTMPS and SRT outputs from the assigned worker's configured reader origins. A consumer's worker uses the dependency chain's earliest lease deadline and replaces its execution when producer ownership changes. The four-node fixture exercises HLS, RTMP and SRT decoding with discovered readers, relocation, and stopping a producer. [Cross-node references](CLUSTER.md#connect-jobs-across-workers)
+
+Process zones constrain worker assignment automatically unless an explicit placement zone overrides them. Configured public legacy playback paths resolve against the active worker's running lease and return temporary HTTPS redirects, including on an up-to-date follower. [Zone routing](CLUSTER.md#automatic-zone-routing) · [Legacy playback paths](CLUSTER.md#legacy-public-playback-paths)
 
 The worker starts a configured process only while it holds a matching committed assignment and a valid lease. The process supervisor rechecks the deadline while the process is running. The leader waits through the prior lease and a safety interval before assigning a different owner. Remote progress is accepted only for a matching epoch. Unreachable nodes lose lease renewals. Optional CPU, memory and GPU pressure rebalancing retires leases and records a single destination and cooldown in Raft. Draining blocks new placements and old leases expire. Relocation restarts a process at its destination. These guarantees assume synchronized clocks and a responsive supervisor. External publishers and destinations may require their own fencing.
 
@@ -61,7 +63,6 @@ First-party UI acceptance remains open for the Castvane UI. With a disposable cl
 ## Open Phase 5 work
 
 - Distributed certificate issuance and renewal leadership. Cluster mode uses externally coordinated public TLS certificates and declines built-in automatic ACME.
-- Legacy playback redirects, automatic zone routing, and automatic discovery of RTMP and SRT reader URLs.
 - Legacy binary snapshot download and remaining response-shape differences. Use the supported member backup commands for private restoration data. The Go /v1/* wire protocol and mixed Go/Rust Raft membership are outside scope.
 - Hardened backup and disaster recovery, upgrade compatibility, additional packet loss and latency tests, larger topology and hardware validation, and checked Docker Compose deployment examples.
 

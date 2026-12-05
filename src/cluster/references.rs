@@ -35,10 +35,14 @@ fn matches_output(config: &Value, reference: &ProcessReference<'_>) -> bool {
         && has_output(config, reference.output)
 }
 
-fn discover_reader(config: &Value, output: &str, origin: &str) -> Option<String> {
-    let address = endpoints(config, "output")
+fn output_address<'a>(config: &'a Value, output: &str) -> Option<&'a str> {
+    endpoints(config, "output")
         .find(|candidate| candidate["id"].as_str() == Some(output))?["address"]
-        .as_str()?;
+        .as_str()
+}
+
+pub(super) fn discover_http(config: &Value, output: &str, origin: &str) -> Option<String> {
+    let address = output_address(config, output)?;
     let (mount, suffix) = [
         ("{fs:disk}/", ""),
         ("{diskfs}/", ""),
@@ -84,6 +88,143 @@ fn discover_reader(config: &Value, output: &str, origin: &str) -> Option<String>
     reader_url(&address).then_some(address)
 }
 
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct TransportReader {
+    origin: String,
+    token_secret: Option<String>,
+    passphrase_secret: Option<String>,
+}
+
+impl TransportReader {
+    pub(super) fn valid(&self, protocol: &str) -> bool {
+        let srt = protocol == "srt";
+        let Ok(url) = Url::parse(&self.origin) else {
+            return false;
+        };
+        let Some((scheme, authority)) = self.origin.split_once("://") else {
+            return false;
+        };
+        let path = authority.split_once('/').map_or("", |(_, path)| path);
+        self.origin.len() <= 2048
+            && !authority.starts_with('/')
+            && !authority.contains('@')
+            && scheme == url.scheme()
+            && if srt {
+                scheme == "srt"
+                    && path.is_empty()
+                    && url.port().is_some()
+                    && self
+                        .origin
+                        .chars()
+                        .all(|c| !c.is_control() && !c.is_whitespace())
+                    && !self.origin.contains('\\')
+            } else {
+                matches!(scheme, "rtmp" | "rtmps")
+                    && reader_url(&self.origin)
+                    && (path.is_empty() || static_channel(path))
+            }
+            && url.host().is_some_and(usable_host)
+            && url.port() != Some(0)
+            && url.username().is_empty()
+            && url.password().is_none()
+            && url.query().is_none()
+            && url.fragment().is_none()
+            && (srt || self.passphrase_secret.is_none())
+            && self
+                .token_secret
+                .iter()
+                .chain(&self.passphrase_secret)
+                .all(|name| {
+                    !name.is_empty()
+                        && name.len() <= 64
+                        && name
+                            .bytes()
+                            .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == b'_')
+                })
+    }
+
+    fn address(&self, channel: &str, protocol: &str) -> Option<String> {
+        let mut url = Url::parse(&self.origin).ok()?;
+        let mut address = if protocol == "srt" {
+            format!("{url}?mode=caller&streamid=read:{channel}:core:")
+        } else {
+            url.path_segments_mut()
+                .ok()?
+                .pop_if_empty()
+                .extend(channel.split('/'));
+            url.to_string()
+        };
+        if let Some(name) = &self.token_secret {
+            if protocol == "srt" {
+                address.push_str(&format!("{{secret:base64url:{name}}}"));
+            } else {
+                address.push_str(&format!("?token={{secret:urlencoded:{name}}}"));
+            }
+        }
+        if let Some(name) = &self.passphrase_secret {
+            address.push_str(&format!("&passphrase={{secret:urlencoded:{name}}}"));
+        }
+        (address.len() <= 2048).then_some(address)
+    }
+}
+
+fn static_channel(path: &str) -> bool {
+    path.len() <= 512
+        && path
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'/' | b'-' | b'_' | b'.' | b'~'))
+        && crate::media::storage::validate_relative_path(path).is_ok()
+}
+
+fn transport_reader(config: &Value, output: &str, peer: &Peer) -> Option<String> {
+    let (placeholder, suffix) = output_address(config, output)?
+        .strip_prefix('{')?
+        .split_once('}')?;
+    let (protocol, name) = placeholder
+        .split_once(",name=")
+        .unwrap_or((placeholder, ""));
+    if placeholder.contains(',') && name.is_empty() {
+        return None;
+    }
+    let domain = config["domain"].as_str().unwrap_or_default();
+    let suffix = if suffix.is_empty() {
+        ""
+    } else {
+        suffix.strip_prefix('/')?
+    };
+    let (reader, channel) = match protocol {
+        "rtmp" => (
+            peer.rtmp_reader.as_ref()?,
+            [domain, name, suffix]
+                .into_iter()
+                .filter(|part| !part.is_empty())
+                .collect::<Vec<_>>()
+                .join("/"),
+        ),
+        "srt" => {
+            let key = [name, suffix, output]
+                .into_iter()
+                .find(|part| !part.is_empty())?;
+            let channel = if domain.is_empty() {
+                key.to_owned()
+            } else {
+                format!("{domain}/{key}")
+            };
+            (peer.srt_reader.as_ref()?, channel)
+        }
+        _ => return None,
+    };
+    if !static_channel(&channel)
+        || [domain, name, suffix]
+            .iter()
+            .any(|part| !part.is_empty() && !static_channel(part))
+    {
+        return None;
+    }
+    reader.address(&channel, protocol)
+}
+
 fn reader_url(raw: &str) -> bool {
     if raw.len() > 2048
         || raw.contains(['{', '}', '\\'])
@@ -109,18 +250,19 @@ fn reader_url(raw: &str) -> bool {
     {
         return false;
     }
-    match url.host() {
-        Some(Host::Domain(host)) => {
-            let host = host.trim_end_matches('.');
-            if let Ok(ip) = host.parse::<IpAddr>() {
-                return usable_ip(ip);
-            }
-            let host = host.to_ascii_lowercase();
-            !host.is_empty() && host != "localhost" && !host.ends_with(".localhost")
-        }
-        Some(Host::Ipv4(ip)) => usable_ip(ip.into()),
-        Some(Host::Ipv6(ip)) => usable_ip(ip.into()),
-        None => false,
+    url.host().is_some_and(usable_host)
+}
+
+fn usable_host(host: Host<&str>) -> bool {
+    match host {
+        Host::Domain(host) => match Host::parse(host.trim_end_matches('.')) {
+            Ok(Host::Ipv4(ip)) => usable_ip(ip.into()),
+            Ok(Host::Ipv6(ip)) => usable_ip(ip.into()),
+            Ok(Host::Domain(host)) => host != "localhost" && !host.ends_with(".localhost"),
+            Err(_) => false,
+        },
+        Host::Ipv4(ip) => usable_ip(ip.into()),
+        Host::Ipv6(ip) => usable_ip(ip.into()),
     }
 }
 
@@ -226,11 +368,17 @@ impl DependencyWalk<'_> {
                 let address = match explicit {
                     Some(address) if reader_url(address) => address.clone(),
                     Some(_) => return None,
-                    None => discover_reader(
-                        &upstream.config,
-                        reference.output,
-                        self.peers.get(&lease.node)?.playback_origin.as_deref()?,
-                    )?,
+                    None => {
+                        let peer = self.peers.get(&lease.node)?;
+                        peer.playback_origin
+                            .as_deref()
+                            .and_then(|origin| {
+                                discover_http(&upstream.config, reference.output, origin)
+                            })
+                            .or_else(|| {
+                                transport_reader(&upstream.config, reference.output, peer)
+                            })?
+                    }
                 };
                 if !reference.source.is_empty()
                     && !address
@@ -242,8 +390,9 @@ impl DependencyWalk<'_> {
                 }
                 if root {
                     let input = &mut self.projection.config["input"][index];
-                    input["address"] = Value::String(address);
-                    if explicit.is_none() {
+                    if explicit.is_none()
+                        && (address.starts_with("https://") || address.starts_with("rtmps://"))
+                    {
                         let options = &mut input["options"];
                         if options.is_null() {
                             *options = Value::Array(Vec::new());
@@ -253,6 +402,7 @@ impl DependencyWalk<'_> {
                             Value::String("1".to_owned()),
                         ]);
                     }
+                    input["address"] = Value::String(address);
                 }
             }
             self.projection.expires_ms = self.projection.expires_ms.min(lease.expires_ms);
@@ -363,7 +513,7 @@ mod tests {
             |domain, address| json!({"domain":domain,"output":[{"id":"out","address":address}]});
         let origin = "https://worker.example.test:8443";
         assert_eq!(
-            discover_reader(
+            discover_http(
                 &config("studio", "{fs:disk}/news live/index.m3u8"),
                 "out",
                 origin
@@ -372,7 +522,7 @@ mod tests {
             Some("https://worker.example.test:8443/studio/news%20live/index.m3u8")
         );
         assert_eq!(
-            discover_reader(&config("studio", "{memfs}/index.m3u8"), "out", origin).as_deref(),
+            discover_http(&config("studio", "{memfs}/index.m3u8"), "out", origin).as_deref(),
             Some("https://worker.example.test:8443/memfs/index.m3u8")
         );
         for path in [
@@ -386,12 +536,12 @@ mod tests {
             "{fs:archive}/index.m3u8",
         ] {
             assert!(
-                discover_reader(&config("", path), "out", origin).is_none(),
+                discover_http(&config("", path), "out", origin).is_none(),
                 "{path}"
             );
         }
         assert!(
-            discover_reader(
+            discover_http(
                 &config("", "{diskfs}/index.m3u8"),
                 "out",
                 "http://worker.example.test"
@@ -407,6 +557,7 @@ mod tests {
             "udp://10.0.0.1:1234",
             "http://media.localhost/index",
             "rtmp://127.0.0.1/live",
+            "rtmp://127.1/live",
             "https://[::ffff:127.0.0.1]/live",
             "http://user:password@media.example.test/live",
             "https://media.example.test/live?token=abc",
@@ -416,5 +567,55 @@ mod tests {
         }
         assert!(reader_url("https://media.example.test/live"));
         assert!(reader_url("rtmps://10.0.0.3/live/stream"));
+    }
+
+    #[test]
+    fn transport_readers_use_static_channels_and_secret_references() {
+        let reader = |origin: &str, encrypted: bool| TransportReader {
+            origin: origin.to_owned(),
+            token_secret: Some("WORKER_TOKEN".to_owned()),
+            passphrase_secret: encrypted.then(|| "WORKER_PASSPHRASE".to_owned()),
+        };
+        let peer = Peer {
+            address: String::new(),
+            playback_origin: None,
+            rtmp_reader: Some(reader("rtmps://worker.example.test:1936/live", false)),
+            srt_reader: Some(reader("srt://worker.example.test:8890", true)),
+            enrollment_expires_at: None,
+            node: Default::default(),
+        };
+        let config = |address| json!({"domain":"studio","output":[{"id":"out","address":address}]});
+        assert!(peer.rtmp_reader.as_ref().unwrap().valid("rtmp"));
+        assert!(peer.srt_reader.as_ref().unwrap().valid("srt"));
+        assert_eq!(
+            transport_reader(&config("{rtmp,name=news}/main"), "out", &peer).as_deref(),
+            Some(
+                "rtmps://worker.example.test:1936/live/studio/news/main?token={secret:urlencoded:WORKER_TOKEN}"
+            )
+        );
+        assert_eq!(
+            transport_reader(&config("{srt}"), "out", &peer).as_deref(),
+            Some(
+                "srt://worker.example.test:8890?mode=caller&streamid=read:studio/out:core:{secret:base64url:WORKER_TOKEN}&passphrase={secret:urlencoded:WORKER_PASSPHRASE}"
+            )
+        );
+        for address in [
+            "{srt,name=../out}",
+            "{srt}/live?passphrase=x",
+            "{rtmp}/live/{date}",
+            "{rtmp,name=}",
+        ] {
+            assert!(transport_reader(&config(address), "out", &peer).is_none());
+        }
+        for origin in [
+            "srt://127.1:8890",
+            "srt://worker.example.test",
+            "srt://worker.example.test:8890/path",
+            "srt://worker.example.test:8890?token=test",
+            "srt://user@worker.example.test:8890",
+        ] {
+            assert!(!reader(origin, false).valid("srt"), "{origin}");
+        }
+        assert!(!reader("rtmp://worker.example.test/live", true).valid("rtmp"));
     }
 }

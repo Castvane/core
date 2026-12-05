@@ -6,6 +6,7 @@ use serde_json::Value;
 pub const MAX_VALUE: usize = 32 * 1024;
 pub const MAX_STATE: usize = 8 * 1024 * 1024;
 pub(super) const OWNERSHIP_GRACE_MS: u64 = 3000;
+const CANCELLATION_MARGIN_MS: u64 = 3000;
 pub(super) const FAILURE_DOMAIN: &str = "failure_domain";
 
 fn is_zero(value: &i64) -> bool {
@@ -193,6 +194,12 @@ pub enum Action {
         now_ms: u64,
         cooldown_ms: u64,
     },
+    CancelRelocation {
+        key: String,
+        revision: u64,
+        epoch: u64,
+        now_ms: u64,
+    },
     Lock {
         key: String,
         owner: u64,
@@ -270,6 +277,8 @@ pub struct Data {
     pub locks: BTreeMap<String, Lease>,
     #[serde(default)]
     pub last_rebalance_ms: u64,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub relocation_cancellation_used: bool,
 }
 
 impl Data {
@@ -297,13 +306,21 @@ impl Data {
     }
 
     pub(super) fn placement_allows(&self, key: &str, job: &Job, id: u64, now: u64) -> bool {
+        self.placement_check(key, job, id, now, true)
+    }
+
+    pub(super) fn leased_placement_allows(&self, key: &str, job: &Job, id: u64, now: u64) -> bool {
+        self.placement_check(key, job, id, now, false)
+    }
+
+    fn placement_check(&self, key: &str, job: &Job, id: u64, now: u64, require_pin: bool) -> bool {
         let Some(node) = self
             .get(Collection::Node, &id.to_string())
             .and_then(|record| serde_json::from_value::<Node>(record.value.clone()).ok())
         else {
             return false;
         };
-        if !eligible(id, &node, &job.requirements) {
+        if !eligible(id, &node, &job.requirements, require_pin) {
             return false;
         }
         let affinity_group = job.requirements.affinity.as_deref();
@@ -364,6 +381,10 @@ impl Data {
     pub fn apply(&mut self, revision: u64, command: &Command) -> Applied {
         if command.version != 1 {
             return Applied::Invalid;
+        }
+        // Even a rejected cancellation is a committed log entry older members cannot read.
+        if matches!(command.action, Action::CancelRelocation { .. }) {
+            self.relocation_cancellation_used = true;
         }
         let mut candidate = self.clone();
         let result = candidate.mutate(revision, &command.action);
@@ -690,6 +711,47 @@ impl Data {
                     .insert(key.clone(), Record { revision, value });
                 self.last_rebalance_ms = *now_ms;
             }
+            Action::CancelRelocation {
+                key,
+                revision: expected,
+                epoch,
+                now_ms,
+            } => {
+                let Some(record) = self.get(Collection::Process, key) else {
+                    return Applied::Missing;
+                };
+                let Ok(mut job) = serde_json::from_value::<Job>(record.value.clone()) else {
+                    return Applied::Invalid;
+                };
+                let Some(assignment) = &mut job.assignment else {
+                    return Applied::Conflict;
+                };
+                let source = assignment.node;
+                let manual = job.requirements.node.is_some_and(|target| target != source);
+                if record.revision != *expected
+                    || assignment.epoch != *epoch
+                    || !job.desired
+                    || assignment.expires_ms <= now_ms.saturating_add(CANCELLATION_MARGIN_MS)
+                    || (!manual && assignment.relocate_to.is_none())
+                {
+                    return Applied::Conflict;
+                }
+                if manual {
+                    job.requirements.node = None;
+                }
+                assignment.relocate_to = None;
+                if !self.placement_allows(key, &job, source, *now_ms) {
+                    return Applied::Conflict;
+                }
+                job.updated_at = (*now_ms / 1000).try_into().unwrap_or(i64::MAX);
+                let Ok(value) = serde_json::to_value(job) else {
+                    return Applied::Invalid;
+                };
+                self.collections
+                    .entry(Collection::Process)
+                    .or_default()
+                    .insert(key.clone(), Record { revision, value });
+            }
             Action::Lock {
                 key,
                 owner,
@@ -747,11 +809,11 @@ impl Data {
     }
 }
 
-fn eligible(id: u64, node: &Node, request: &Requirements) -> bool {
+fn eligible(id: u64, node: &Node, request: &Requirements, require_pin: bool) -> bool {
     node.role.runs_media()
         && !node.disabled
         && !node.draining
-        && request.node.is_none_or(|required| required == id)
+        && (!require_pin || request.node.is_none_or(|required| required == id))
         && (request.zone.is_empty() || node.zones.contains(&request.zone))
         && request
             .labels
@@ -1062,6 +1124,105 @@ mod tests {
         assert_eq!(entry.value["assignment"]["node"], 1);
         assert_eq!(entry.value["assignment"]["epoch"], 10);
         assert_eq!(entry.value["assignment"]["relocate_to"], 2);
+    }
+
+    #[test]
+    fn cancellation_fences_stale_commands_and_preserves_the_source_lease() {
+        for manual in [false, true] {
+            let mut state = Data::default();
+            state
+                .collections
+                .entry(Collection::Node)
+                .or_default()
+                .insert(
+                    "1".into(),
+                    Record {
+                        revision: 1,
+                        value: serde_json::json!({}),
+                    },
+                );
+            state
+                .collections
+                .entry(Collection::Process)
+                .or_default()
+                .insert(
+                    "stream".into(),
+                    Record {
+                        revision: 5,
+                        value: serde_json::json!({
+                            "config":{"id":"stream"},"desired":true,"epoch":10,
+                            "requirements":{"node":manual.then_some(2)},
+                            "assignment":{"node":1,"epoch":10,"expires_ms":120_000,
+                                "resources":{"processes":1},"relocate_to":(!manual).then_some(2)}
+                        }),
+                    },
+                );
+            let job: Job = serde_json::from_value(
+                state
+                    .get(Collection::Process, "stream")
+                    .unwrap()
+                    .value
+                    .clone(),
+            )
+            .unwrap();
+            if manual {
+                assert!(!state.placement_allows("stream", &job, 1, 115_000));
+                assert!(state.leased_placement_allows("stream", &job, 1, 115_000));
+            }
+            let cancel = |revision, epoch, now_ms| Action::CancelRelocation {
+                key: "stream".into(),
+                revision,
+                epoch,
+                now_ms,
+            };
+            assert!(!state.relocation_cancellation_used);
+            for action in [
+                cancel(4, 10, 115_000),
+                cancel(5, 9, 115_000),
+                cancel(5, 10, 117_000),
+            ] {
+                assert!(matches!(apply(&mut state, 11, action), Applied::Conflict));
+            }
+            assert!(state.relocation_cancellation_used);
+            assert!(matches!(
+                apply(&mut state, 12, cancel(5, 10, 115_000)),
+                Applied::Updated(12)
+            ));
+            let entry = state.get(Collection::Process, "stream").unwrap();
+            assert_eq!(entry.value["assignment"]["node"], 1);
+            assert_eq!(entry.value["assignment"]["epoch"], 10);
+            assert_eq!(entry.value["assignment"]["expires_ms"], 120_000);
+            assert_eq!(entry.value["assignment"]["resources"]["processes"], 1);
+            assert!(entry.value["assignment"]["relocate_to"].is_null());
+            assert!(entry.value["requirements"]["node"].is_null());
+            assert!(state.relocation_cancellation_used);
+            assert!(matches!(
+                apply(&mut state, 13, cancel(12, 10, 115_000)),
+                Applied::Conflict
+            ));
+            assert!(matches!(
+                apply(
+                    &mut state,
+                    14,
+                    Action::Assign {
+                        key: "stream".into(),
+                        revision: 12,
+                        node: 1,
+                        now_ms: 116_000,
+                        expires_ms: 124_000,
+                        capacity: Capacity {
+                            processes: 1,
+                            ..Capacity::default()
+                        },
+                    }
+                ),
+                Applied::Updated(14)
+            ));
+            assert_eq!(
+                state.get(Collection::Process, "stream").unwrap().value["assignment"]["epoch"],
+                10
+            );
+        }
     }
 
     #[test]

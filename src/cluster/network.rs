@@ -48,6 +48,13 @@ use crate::StartupError;
 const MAX_MESSAGE: usize = 1_048_576;
 pub(super) const VERSION: &str = "/internal/cluster/v1";
 const PLACEMENT_GROUPS_PATH: &str = "/placement/groups";
+const RELOCATION_CANCEL_PATH: &str = "/placement/cancel-relocation";
+
+#[derive(Clone, Copy)]
+pub(super) enum PlacementFeature {
+    Groups,
+    CancelRelocation,
+}
 
 #[derive(Clone)]
 pub struct Network {
@@ -83,12 +90,16 @@ impl Network {
         self.transport.borrow().client.clone()
     }
 
-    pub(super) async fn supports_placement_groups(&self, id: u64) -> bool {
+    pub(super) async fn supports_placement(&self, id: u64, feature: PlacementFeature) -> bool {
         let Some(peer) = self.peers.get(&id) else {
             return false;
         };
+        let path = match feature {
+            PlacementFeature::Groups => PLACEMENT_GROUPS_PATH,
+            PlacementFeature::CancelRelocation => RELOCATION_CANCEL_PATH,
+        };
         self.client()
-            .get(format!("{}{VERSION}{PLACEMENT_GROUPS_PATH}", peer.address))
+            .get(format!("{}{VERSION}{path}", peer.address))
             .header("x-castvane-cluster", self.cluster.as_ref())
             .timeout(Duration::from_secs(2))
             .send()
@@ -284,6 +295,10 @@ pub async fn serve(
             Router::new()
                 .route(
                     PLACEMENT_GROUPS_PATH,
+                    axum::routing::get(|| async { StatusCode::NO_CONTENT }),
+                )
+                .route(
+                    RELOCATION_CANCEL_PATH,
                     axum::routing::get(|| async { StatusCode::NO_CONTENT }),
                 )
                 .route(

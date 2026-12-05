@@ -952,6 +952,7 @@ fn cluster_paths(spec: &mut Value) {
         ("/tls/reload", &["put"][..]),
         ("/deployments", &["get"][..]),
         ("/reallocation", &["put"][..]),
+        ("/reallocation/cancel", &["put"][..]),
         ("/process", &["get", "post"][..]),
         ("/process/{id}", &["get", "put", "delete"][..]),
         ("/process/{id}/config", &["get"][..]),
@@ -1154,14 +1155,30 @@ fn cluster_paths(spec: &mut Value) {
     }}});
     relocation["responses"]["200"] = json!({"description":"Placement saved or preview returned",
         "content":{"application/json":{"schema":{"oneOf":[{"const":"OK"},{
-            "type":"object","required":["id","requested_node","configured_node","current_node","desired","revision","eligible_nodes"],
+            "type":"object","required":["id","requested_node","configured_node","current_node","current_epoch","pending_destination","desired","revision","eligible_nodes"],
             "properties":{"id":{"type":"string"},"requested_node":{"type":["integer","null"]},
                 "configured_node":{"type":["integer","null"],"description":"Currently committed destination requirement."},
+                "current_epoch":{"type":["integer","null"],"minimum":1,"description":"Epoch of the current assignment."},
+                "pending_destination":{"type":["integer","null"],"minimum":1,"description":"Committed destination of a pending move."},
                 "current_node":{"type":["integer","null"]},"desired":{"type":"boolean"},"revision":{"type":"integer"},
                 "eligible_nodes":{"type":"array","items":{"type":"integer"}}}
         }]}}}
     });
     relocation["responses"]["405"] = error();
+
+    let cancel = &mut spec["paths"]["/api/v3/cluster/reallocation/cancel"]["put"];
+    cancel["description"] = json!(
+        "Cancel a pending move on the leader using the revision and epoch returned by a placement preview. Requires a cluster administrator, quorum, and cancellation support on every member."
+    );
+    cancel["requestBody"] = json!({"required":true,"content":{"application/json":{
+        "schema":{"type":"object","additionalProperties":false,"required":["id","revision","epoch"],
+            "properties":{"id":{"type":"string"},"revision":{"type":"integer","minimum":1},
+                "epoch":{"type":"integer","minimum":1}}},
+        "example":{"id":"video","revision":42,"epoch":1}
+    }}});
+    cancel["responses"]["200"] = ok();
+    cancel["responses"]["405"] = error();
+    cancel["responses"]["409"] = error();
 
     spec["paths"]["/api/v3/cluster/node/{id}/state"]["put"]["requestBody"] = json!({
         "required":true,"content":{"application/json":{"schema":{"oneOf":[

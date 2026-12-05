@@ -33,7 +33,7 @@ use zeroize::Zeroizing;
 
 use crate::{StartupError, persistence::Store};
 use model::{Action, Applied, Collection, Command, Data, Node, Role, valid_key};
-use network::Network;
+use network::{Network, PlacementFeature};
 use storage::SqliteStore;
 
 openraft::declare_raft_types!(pub Types: D = Command, R = Applied);
@@ -627,11 +627,8 @@ impl Cluster {
         let peer = self.peers.get(&id).ok_or(Failure::Invalid)?;
         self.quorum().await?;
         self.enrollment_allowed(id)?;
-        if self.local().await?.uses_placement_groups()
-            && !self.network.supports_placement_groups(id).await
-        {
-            return Err(Failure::PlacementUpgrade);
-        }
+        self.require_state_features(&[id], &self.local().await?)
+            .await?;
         tokio::time::timeout(
             Duration::from_secs(4),
             self.raft
@@ -680,10 +677,8 @@ impl Cluster {
             .machine()
             .await
             .map_err(|_| Failure::Unavailable)?;
-        if machine.data.uses_placement_groups() {
-            self.require_placement_groups(ids.iter().copied().collect())
-                .await?;
-        }
+        self.require_state_features(&ids.iter().copied().collect::<Vec<_>>(), &machine.data)
+            .await?;
         for id in machine
             .membership
             .voter_ids()
@@ -707,26 +702,47 @@ impl Cluster {
         Ok(())
     }
 
-    async fn require_placement_groups(&self, members: Vec<u64>) -> Result<(), Failure> {
+    async fn require_state_features(&self, members: &[u64], state: &Data) -> Result<(), Failure> {
+        if state.uses_placement_groups() {
+            self.require_placement_feature(members, PlacementFeature::Groups)
+                .await?;
+        }
+        if state.relocation_cancellation_used {
+            self.require_placement_feature(members, PlacementFeature::CancelRelocation)
+                .await?;
+        }
+        Ok(())
+    }
+
+    async fn require_placement_feature(
+        &self,
+        members: &[u64],
+        feature: PlacementFeature,
+    ) -> Result<(), Failure> {
         use futures_util::{StreamExt, stream};
         let mut results =
-            stream::iter(members)
+            stream::iter(members.iter().copied())
                 .map(|id| async move {
-                    id == self.id || self.network.supports_placement_groups(id).await
+                    id == self.id || self.network.supports_placement(id, feature).await
                 })
                 .buffer_unordered(8);
         while let Some(ready) = results.next().await {
             if !ready {
-                return Err(Failure::PlacementUpgrade);
+                return Err(match feature {
+                    PlacementFeature::Groups => Failure::PlacementUpgrade,
+                    PlacementFeature::CancelRelocation => Failure::RelocationUpgrade,
+                });
             }
         }
         Ok(())
     }
 
-    pub(crate) async fn write_grouped_placement(&self, action: Action) -> Result<(), Failure> {
-        let _update = self.topology.try_lock().map_err(|_| Failure::Conflict)?;
+    async fn require_current_placement_feature(
+        &self,
+        feature: PlacementFeature,
+    ) -> Result<(), Failure> {
         self.quorum().await?;
-        let members = self
+        let members: Vec<_> = self
             .raft
             .metrics()
             .borrow_watched()
@@ -734,8 +750,33 @@ impl Cluster {
             .nodes()
             .map(|(id, _)| *id)
             .collect();
-        self.require_placement_groups(members).await?;
+        self.require_placement_feature(&members, feature).await
+    }
+
+    pub(crate) async fn write_grouped_placement(&self, action: Action) -> Result<(), Failure> {
+        let _update = self.topology.try_lock().map_err(|_| Failure::Conflict)?;
+        self.require_current_placement_feature(PlacementFeature::Groups)
+            .await?;
         self.write(action).await?;
+        Ok(())
+    }
+
+    pub(crate) async fn cancel_relocation(
+        &self,
+        key: String,
+        revision: u64,
+        epoch: u64,
+    ) -> Result<(), Failure> {
+        let _update = self.topology.try_lock().map_err(|_| Failure::Conflict)?;
+        self.require_current_placement_feature(PlacementFeature::CancelRelocation)
+            .await?;
+        self.write(Action::CancelRelocation {
+            key,
+            revision,
+            epoch,
+            now_ms: work::now_ms(),
+        })
+        .await?;
         Ok(())
     }
 
@@ -923,6 +964,7 @@ pub enum Failure {
     Conflict,
     EnrollmentExpired,
     PlacementUpgrade,
+    RelocationUpgrade,
     Full,
     Unavailable,
     Uncertain,

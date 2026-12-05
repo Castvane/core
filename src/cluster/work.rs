@@ -119,7 +119,7 @@ impl Cluster {
                                 if !job.desired { continue; }
                                 if let Some(assignment) = &job.assignment
                                     && assignment.node == node.id
-                                    && state.placement_allows(&id, &job, node.id, high_water)
+                                    && state.leased_placement_allows(&id, &job, node.id, high_water)
                                     && let Some(remaining) = assignment.expires_ms.checked_sub(high_water.saturating_add(1500))
                                     && (200..=30_000).contains(&remaining)
                                 {

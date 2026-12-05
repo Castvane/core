@@ -226,6 +226,35 @@ def media_running(node, owner=None):
             and (owner is None or value["assignment"]["node"] == owner) and value)
 
 
+def verify_relocation_cancellation(leader, worker):
+    def fresh_lease(after=0):
+        state = media_running(leader, worker.id)
+        if state:
+            assignment = state["assignment"]
+            if assignment["expires_ms"] > max(after, int(time.time() * 1000) + 5500):
+                return assignment
+        return None
+
+    lease = eventually(fresh_lease, "no fresh lease available for cancellation")
+    state_path = "/api/v3/process/video/state"
+    code, initial = worker.request("GET", state_path)
+    assert code == 200 and initial["pid"] > 0
+    leader.call("PUT", "/reallocation", {"id": "video", "node": 2})
+    preview = leader.call("PUT", "/reallocation", {"id": "video", "dry_run": True})
+    assert preview["pending_destination"] == 2 and preview["current_epoch"] == lease["epoch"]
+    cancel = {"id": "video", "revision": preview["revision"], "epoch": preview["current_epoch"]}
+    assert leader.request("PUT", "/api/v3/cluster/reallocation/cancel", cancel, auth=False)[0] in (401, 403)
+    leader.call("PUT", "/reallocation/cancel", {**cancel, "revision": cancel["revision"] - 1}, expected=409)
+    assert leader.call("PUT", "/reallocation/cancel", cancel) == "OK"
+    leader.call("PUT", "/reallocation/cancel", cancel, expected=409)
+    state = eventually(lambda: fresh_lease(lease["expires_ms"]),
+                       "source lease was not renewed after cancellation")
+    assert state["epoch"] == lease["epoch"]
+    assert worker.request("GET", state_path)[1]["pid"] == initial["pid"]
+    assert leader.call("GET", "/process/video")["placement"]["node"] is None
+    print("Relocation cancellation preserved the source epoch and FFmpeg PID.", flush=True)
+
+
 def verify_placement_groups(leader, fixture, link_to_worker):
     leader.call("POST", "/process", {
         **fixture, "id": "invalid-group", "placement": {"affinity": "contains whitespace"},
@@ -550,13 +579,12 @@ def exercise(binary, root, upgrade_from=None, go_reference=None):
                         else:
                             assert status == 404, "leadership handoff during the upgrade failed"
                     if leader_node.id == voter:
-                        problem = leader_node.call("POST", "/process", {
-                            "id": "mixed-version-group",
-                            "input": [{"id": "input", "address": "testsrc2", "options": ["-f", "lavfi"]}],
-                            "output": [{"id": "output", "address": "-", "options": ["-f", "null"]}],
-                            "placement": {"affinity": "fixture-pipeline"},
-                        }, expected=409)
-                        assert "support placement groups" in " ".join(problem["details"])
+                        status, problem = leader_node.request("PUT", "/api/v3/cluster/reallocation/cancel", {
+                            "id": "missing-upgrade-job", "revision": 1, "epoch": 1,
+                        })
+                        assert status in (404, 409), (status, problem)
+                        if status == 409:
+                            assert "support relocation cancellation" in " ".join(problem["details"])
                 assert leader_node.call("GET", "/db/kv/pre-upgrade")["value"] == "retained"
                 assert leader_node.call("GET", "/db/kv/pre-upgrade-67")["value"] == 67
                 leader_node.call("PUT", f"/db/kv/upgrade-step-{voter}", {"value": voter})
@@ -845,6 +873,7 @@ def exercise(binary, root, upgrade_from=None, go_reference=None):
         probe = leader_node.call("GET", "/process/video/probe")
         assert probe["streams"][0]["type"] == "video"
         print(f"remote deployment {time.monotonic() - started:.3f}s", flush=True)
+        verify_relocation_cancellation(leader_node, worker)
         started = time.monotonic()
         preview = leader_node.call("PUT", "/reallocation", {"id": "video", "node": 2, "dry_run": True})
         assert preview["id"] == "video" and preview["desired"] is True

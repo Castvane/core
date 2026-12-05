@@ -96,7 +96,19 @@ For the legacy request shape, submit `[{"target_node_id":"2","process_ids":[{"id
 {"id":"video","node":2,"dry_run":true}
 ```
 
-The preview returns `current_node`, `requested_node`, `desired`, the process `revision`, and a sorted list of `eligible_nodes`. It checks reachable members using current placement requirements, fresh telemetry and committed capacity reservations. An empty list means the preview found no eligible target. A preview makes no placement change and reserves no capacity. The target must still qualify when the scheduler acts. To request relocation, submit the same ID and node with `dry_run` omitted or false.
+The preview returns `current_node`, `current_epoch`, `requested_node`, `configured_node`, `pending_destination`, `desired`, the process `revision`, and a sorted list of `eligible_nodes`. It checks reachable members using current placement requirements, fresh telemetry and committed capacity reservations. An empty list means the preview found no eligible target. A preview makes no placement change and reserves no capacity. The target must still qualify when the scheduler acts. To request relocation, submit the same ID and node with `dry_run` omitted or false.
+
+### Cancel a pending relocation
+
+When the preview shows a pending destination, send `PUT /api/v3/cluster/reallocation/cancel` to the leader as a cluster administrator. Use the preview's process revision and current lease epoch.
+
+```json
+{"id":"video","revision":42,"epoch":1}
+```
+
+Cancellation clears the pending manual destination or scheduler target while retaining the source assignment, its epoch and reserved resources. The current worker can continue its existing FFmpeg execution if it renews the lease before its cutoff. The request returns JSON `"OK"` on success and HTTP 409 if the revision or epoch is stale, the source is no longer eligible, the move is complete, or the lease has three seconds or less remaining.
+
+Every current cluster member must be reachable and support this operation. Complete the rolling upgrade before attempting cancellation. Even rejected cancellation commands can appear in the Raft log. A downgrade requires restoring a backup taken before the first cancellation attempt into an isolated cluster.
 
 ## Availability and recovery
 

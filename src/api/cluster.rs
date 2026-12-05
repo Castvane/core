@@ -50,6 +50,7 @@ pub fn routes() -> Router<Arc<App>> {
             )
             .route("/snapshot", get(snapshot))
             .route("/reallocation", put(relocate))
+            .route("/reallocation/cancel", put(cancel_relocation))
             .route("/node", get(nodes))
             .route("/node/{id}", get(node).post(enroll))
             .route("/node/{id}/version", get(node_version))
@@ -170,6 +171,10 @@ impl From<Failure> for ApiError {
             Failure::PlacementUpgrade => Self::Http(
                 StatusCode::CONFLICT,
                 "all cluster members must be reachable and support placement groups",
+            ),
+            Failure::RelocationUpgrade => Self::Http(
+                StatusCode::CONFLICT,
+                "all cluster members must be reachable and support relocation cancellation",
             ),
             Failure::Full => {
                 Self::Http(StatusCode::INSUFFICIENT_STORAGE, "cluster capacity reached")
@@ -1011,6 +1016,30 @@ struct Relocation {
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RelocationCancellation {
+    id: String,
+    revision: u64,
+    epoch: u64,
+}
+
+async fn cancel_relocation(
+    State(app): StateArg,
+    Extension(actor): Actor,
+    data: Result<Json<RelocationCancellation>, JsonRejection>,
+) -> Reply {
+    let cluster = authorized(&app, &actor)?;
+    let update = body(data)?;
+    if !crate::cluster::model::valid_key(&update.id) || update.revision == 0 || update.epoch == 0 {
+        return Err(Failure::Invalid.into());
+    }
+    cluster
+        .cancel_relocation(update.id, update.revision, update.epoch)
+        .await?;
+    Ok(Json(json!("OK")))
+}
+
+#[derive(Deserialize)]
 #[serde(untagged)]
 enum RelocationRequest {
     Native(Relocation),
@@ -1061,7 +1090,11 @@ async fn relocate(
             "id":relocation.id,
             "requested_node":relocation.node,
             "configured_node":configured_node,
-            "current_node":job.assignment.map(|assignment|assignment.node),
+            "current_node":job.assignment.as_ref().map(|assignment|assignment.node),
+            "current_epoch":job.assignment.as_ref().map(|assignment|assignment.epoch),
+            "pending_destination":job.assignment.as_ref().and_then(|assignment| {
+                configured_node.filter(|&node| node != assignment.node).or(assignment.relocate_to)
+            }),
             "desired":job.desired,
             "revision":record.revision,
             "eligible_nodes":eligible_nodes

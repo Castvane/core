@@ -872,12 +872,22 @@ def exercise(binary, root, origins, certificate, upgrade_from=None, go_reference
             schema_status, old_schema = leader_node.request("GET", "/api/swagger/doc.json")
             assert schema_status == 200
             old_process = old_schema["paths"]["/api/v3/cluster/process"]["post"]
-            old_supports_references = "shared_outputs" in old_process["requestBody"]["content"]["application/json"]["schema"]["properties"]
+            old_properties = old_process.get("requestBody", {}).get("content", {}).get(
+                "application/json", {}).get("schema", {}).get("properties", {})
+            old_supports_references = "shared_outputs" in old_properties
+            leader_node.call("POST", "/zone", {"id": "zone-west"})
+            leader_node.call("POST", "/process", {
+                "id": "legacy-zone", "zone": "zone-west",
+                "input": [{"id": "test", "address": "testsrc2", "options": ["-f", "lavfi"]}],
+                "output": [{"id": "out", "address": "-", "options": ["-f", "null"]}],
+            })
+            zone_preview = {"id": "legacy-zone", "node": 2, "dry_run": True}
             leader_node.call("PUT", "/db/kv/pre-upgrade", {"value": "retained"})
             for index in range(68):
                 leader_node.call("PUT", f"/db/kv/pre-upgrade-{index}", {"value": index})
             eventually(lambda: leader_node.call("GET", "/snapshot")["snapshot_index"],
                        "older build did not persist a snapshot")
+            upgraded = set()
             for voter in (2, 3, 1, 4):
                 member = cohort[voter]
                 member.stop()
@@ -889,6 +899,7 @@ def exercise(binary, root, origins, certificate, upgrade_from=None, go_reference
                     options["gpu_sessions"] = {GPU_FIXTURE: {"encode": 1}}
                 member.options.write_text(json.dumps(options))
                 member.start()
+                upgraded.add(voter)
                 leader_node = eventually(leader, "no quorum after rolling upgrade")
                 if voter == 2:
                     if leader_node.id != voter:
@@ -927,8 +938,16 @@ def exercise(binary, root, origins, certificate, upgrade_from=None, go_reference
                 assert leader_node.call("GET", "/db/kv/pre-upgrade")["value"] == "retained"
                 assert leader_node.call("GET", "/db/kv/pre-upgrade-67")["value"] == 67
                 leader_node.call("PUT", f"/db/kv/upgrade-step-{voter}", {"value": voter})
+                if voter in (2, 3) and leader_node.id in upgraded:
+                    eventually(lambda: leader_node.call("PUT", "/reallocation", zone_preview)["eligible_nodes"] == [2],
+                               "zone routing activated before the older voter was upgraded")
             for voter in (2, 3, 1, 4):
                 assert leader_node.call("GET", f"/db/kv/upgrade-step-{voter}")["value"] == voter
+            eventually(lambda: leader_node.request("PUT", "/api/v3/cluster/reallocation",
+                                                   {"id": "legacy-zone", "node": 2})[0] == 409,
+                       "existing process zone did not constrain placement after the rolling upgrade")
+            leader_node.call("DELETE", "/process/legacy-zone")
+            leader_node.call("DELETE", "/zone/zone-west")
             print("Rolling upgrade retained pre-upgrade snapshots and writes during the rollout.", flush=True)
 
         def control_readiness():

@@ -53,6 +53,7 @@ pub fn routes() -> Router<Arc<App>> {
             .route("/reallocation/cancel", put(cancel_relocation))
             .route("/node", get(nodes))
             .route("/node/{id}", get(node).post(enroll))
+            .route("/node/{id}/resources", get(node_resources))
             .route("/node/{id}/version", get(node_version))
             .route("/node/{id}/files", get(node_media))
             .route("/node/{id}/process", get(node_processes))
@@ -176,6 +177,10 @@ impl From<Failure> for ApiError {
                 StatusCode::CONFLICT,
                 "all cluster members must be reachable and support relocation cancellation",
             ),
+            Failure::GpuSessionsUpgrade => Self::Http(
+                StatusCode::CONFLICT,
+                "all cluster members must be reachable and support GPU session reservations",
+            ),
             Failure::Full => {
                 Self::Http(StatusCode::INSUFFICIENT_STORAGE, "cluster capacity reached")
             }
@@ -241,6 +246,33 @@ async fn node(State(app): StateArg, Extension(actor): Actor, Path(id): Path<u64>
 async fn enroll(State(app): StateArg, Extension(actor): Actor, Path(id): Path<u64>) -> Reply {
     authorized(&app, &actor)?.enroll(id).await?;
     Ok(Json(json!("OK")))
+}
+
+async fn node_resources(
+    State(app): StateArg,
+    Extension(actor): Actor,
+    Path(id): Path<u64>,
+) -> Reply {
+    let cluster = authorized(&app, &actor)?;
+    if cluster
+        .raft
+        .metrics()
+        .borrow_watched()
+        .membership_config
+        .get_node(&id)
+        .is_none()
+    {
+        return Err(Failure::Missing.into());
+    }
+    let report = cluster.report(id).await.ok_or(ApiError::Http(
+        StatusCode::SERVICE_UNAVAILABLE,
+        "node resource telemetry is unavailable",
+    ))?;
+    let capacity = report.observation.capacity;
+    Ok(Json(json!({"observed_ms":report.observed_ms,"capacity":{
+        "cpu":capacity.cpu,"memory":capacity.memory,"processes":capacity.processes,
+        "gpu_memory":capacity.gpu_memory,"gpu_sessions":capacity.gpu_sessions
+    }})))
 }
 
 async fn node_version(
@@ -779,10 +811,15 @@ async fn configure_job(cluster: &Cluster, key: String, job: Job, expected: u64) 
     if !job.requirements.groups_valid() {
         return Err(ApiError::bad_request("invalid placement group"));
     }
-    if job.requirements.has_groups() {
+    if !job.requirements.gpu_sessions_valid() {
+        return Err(ApiError::bad_request("invalid GPU session reservations"));
+    }
+    let groups = job.requirements.has_groups();
+    let gpu_sessions = !job.requirements.capacity.gpu_sessions.is_empty();
+    if groups || gpu_sessions {
         let config = job.config.clone();
         cluster
-            .write_grouped_placement(job_update(key, job, expected))
+            .write_placement(job_update(key, job, expected), groups, gpu_sessions)
             .await?;
         Ok(Json(config))
     } else {

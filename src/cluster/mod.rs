@@ -32,7 +32,7 @@ use tokio_util::sync::CancellationToken;
 use zeroize::Zeroizing;
 
 use crate::{StartupError, persistence::Store};
-use model::{Action, Applied, Collection, Command, Data, Node, Role, valid_key};
+use model::{Action, Applied, CodecSessions, Collection, Command, Data, Node, Role, valid_key};
 use network::{Network, PlacementFeature};
 use storage::SqliteStore;
 
@@ -55,6 +55,8 @@ pub struct Settings {
     pub lease_ms: u64,
     #[serde(default)]
     pub rebalance: Option<Rebalance>,
+    #[serde(default)]
+    pub gpu_sessions: BTreeMap<String, CodecSessions>,
 }
 
 #[derive(Deserialize)]
@@ -123,6 +125,7 @@ pub struct Cluster {
     bind: std::net::SocketAddr,
     lease_ms: u64,
     rebalance: Option<Rebalance>,
+    gpu_sessions: BTreeMap<String, CodecSessions>,
 }
 
 async fn bounded_file(path: &Path) -> Result<Vec<u8>, StartupError> {
@@ -139,6 +142,9 @@ async fn bounded_file(path: &Path) -> Result<Vec<u8>, StartupError> {
 impl Settings {
     pub async fn read(path: &Path) -> Result<Self, StartupError> {
         let settings: Self = serde_json::from_slice(&bounded_file(path).await?)?;
+        if !model::valid_gpu_sessions(&settings.gpu_sessions) {
+            return Err("invalid cluster gpu_sessions limits".into());
+        }
         if !valid_key(&settings.cluster)
             || !(8000..=30000).contains(&settings.lease_ms)
             || settings.rebalance.as_ref().is_some_and(|rule| {
@@ -357,6 +363,7 @@ impl Cluster {
             bind: settings.bind,
             lease_ms: settings.lease_ms,
             rebalance: settings.rebalance,
+            gpu_sessions: settings.gpu_sessions,
         }))
     }
 
@@ -711,6 +718,10 @@ impl Cluster {
             self.require_placement_feature(members, PlacementFeature::CancelRelocation)
                 .await?;
         }
+        if state.gpu_sessions_used {
+            self.require_placement_feature(members, PlacementFeature::GpuSessions)
+                .await?;
+        }
         Ok(())
     }
 
@@ -731,6 +742,7 @@ impl Cluster {
                 return Err(match feature {
                     PlacementFeature::Groups => Failure::PlacementUpgrade,
                     PlacementFeature::CancelRelocation => Failure::RelocationUpgrade,
+                    PlacementFeature::GpuSessions => Failure::GpuSessionsUpgrade,
                 });
             }
         }
@@ -753,10 +765,21 @@ impl Cluster {
         self.require_placement_feature(&members, feature).await
     }
 
-    pub(crate) async fn write_grouped_placement(&self, action: Action) -> Result<(), Failure> {
+    pub(crate) async fn write_placement(
+        &self,
+        action: Action,
+        groups: bool,
+        gpu_sessions: bool,
+    ) -> Result<(), Failure> {
         let _update = self.topology.try_lock().map_err(|_| Failure::Conflict)?;
-        self.require_current_placement_feature(PlacementFeature::Groups)
-            .await?;
+        if groups {
+            self.require_current_placement_feature(PlacementFeature::Groups)
+                .await?;
+        }
+        if gpu_sessions {
+            self.require_current_placement_feature(PlacementFeature::GpuSessions)
+                .await?;
+        }
         self.write(action).await?;
         Ok(())
     }
@@ -965,6 +988,7 @@ pub enum Failure {
     EnrollmentExpired,
     PlacementUpgrade,
     RelocationUpgrade,
+    GpuSessionsUpgrade,
     Full,
     Unavailable,
     Uncertain,

@@ -20,8 +20,8 @@ use crate::{
 use super::{
     Cluster,
     model::{
-        Action, Capacity, Collection, Data, Job, Node, OWNERSHIP_GRACE_MS, Observation,
-        Requirements,
+        Action, Capacity, CodecSessions, Collection, Data, Job, Node, OWNERSHIP_GRACE_MS,
+        Observation, Requirements,
     },
     network::Network,
 };
@@ -133,7 +133,7 @@ impl Cluster {
                         reconcile(&engine,&gate,&mut active,targets).await;
                         let (ready,_) = ops.components();
                         if ready {
-                            let telemetry = telemetry(&engine,&ops,&media,&active,read_node(&state,node.id).as_ref()).await;
+                            let telemetry = telemetry(&engine,&ops,&media,&active,read_node(&state,node.id).as_ref(), &node.gpu_sessions).await;
                             *node.telemetry.write().await = Some(telemetry);
                         } else {
                             *node.telemetry.write().await = None;
@@ -229,7 +229,7 @@ impl Cluster {
                     .keys()
                     .filter_map(|id| {
                         let obs = observation(*id)?;
-                        let free = remaining_capacity(&state, &key, *id, &job, obs)?;
+                        let free = state.remaining_capacity(&key, *id, &job, &obs.capacity)?;
                         Some((*id, obs, free.processes))
                     })
                     .max_by_key(|(id, _, free)| {
@@ -296,7 +296,8 @@ impl Cluster {
                 continue;
             }
             let uses_gpu = !job.requirements.encoders.is_empty()
-                || !job.requirements.capacity.gpu_memory.is_empty();
+                || !job.requirements.capacity.gpu_memory.is_empty()
+                || !job.requirements.capacity.gpu_sessions.is_empty();
             let thresholds = policy.thresholds(uses_gpu);
             if !observations
                 .get(&current.node)
@@ -313,7 +314,9 @@ impl Cluster {
                 {
                     return false;
                 }
-                remaining_capacity(&state, &key, id, &job, observed).is_some()
+                state
+                    .remaining_capacity(&key, id, &job, &observed.capacity)
+                    .is_some()
             });
             if let Some((&destination, _)) = destination
                 && let Some(record) = state.get(Collection::Process, &key)
@@ -353,7 +356,9 @@ impl Cluster {
                 if !supplies(&observed, &job.requirements) {
                     return None;
                 }
-                remaining_capacity(state, key, id, job, &observed).map(|_| id)
+                state
+                    .remaining_capacity(key, id, job, &observed.capacity)
+                    .map(|_| id)
             })
             .buffer_unordered(8)
             .filter_map(|id| async move { id })
@@ -416,26 +421,6 @@ fn memory_pressure(host: &crate::ops::resources::Snapshot) -> Option<f64> {
 
 fn percent(used: u64, capacity: u64) -> Option<f64> {
     (capacity != 0).then(|| (used as f64 * 100.0 / capacity as f64).min(100.0))
-}
-
-fn remaining_capacity(
-    state: &Data,
-    key: &str,
-    node: u64,
-    job: &Job,
-    observed: &Observation,
-) -> Option<Capacity> {
-    let mut free = observed.capacity.clone();
-    for (other_key, other) in jobs(state) {
-        if other_key != key
-            && let Some(assigned) = other.assignment
-            && assigned.node == node
-        {
-            free.reserve(&assigned.resources)?;
-        }
-    }
-    free.reserve(&job.requirements.capacity)?;
-    Some(free)
 }
 
 fn supplies(observed: &Observation, requirements: &Requirements) -> bool {
@@ -543,6 +528,7 @@ async fn telemetry(
     media: &Media,
     active: &BTreeMap<String, Deployment>,
     node: Option<&Node>,
+    configured_gpu_sessions: &BTreeMap<String, CodecSessions>,
 ) -> Telemetry {
     let host = ops.host();
     let (max, _) = engine.diagnostics();
@@ -613,6 +599,15 @@ async fn telemetry(
                 .unwrap_or(0),
             processes: max as u64,
             gpu_memory,
+            gpu_sessions: host
+                .gpus
+                .iter()
+                .filter_map(|gpu| {
+                    configured_gpu_sessions
+                        .get(&gpu.identifier)
+                        .map(|&limits| (gpu.identifier.clone(), limits))
+                })
+                .collect(),
         },
         storage: media.mounts.keys().cloned().collect(),
         protocols,

@@ -19,6 +19,7 @@ import time
 
 
 PASSWORD = "disposable-cluster-password"
+GPU_FIXTURE = "castvane-test-gpu-not-present"
 
 
 def eventually(check, description, seconds=30):
@@ -253,6 +254,41 @@ def verify_relocation_cancellation(leader, worker):
     assert worker.request("GET", state_path)[1]["pid"] == initial["pid"]
     assert leader.call("GET", "/process/video")["placement"]["node"] is None
     print("Relocation cancellation preserved the source epoch and FFmpeg PID.", flush=True)
+
+
+def gpu_job(identifier):
+    return {
+        "id": identifier,
+        "autostart": True,
+        "input": [{"id": "input", "address": "testsrc2", "options": ["-f", "lavfi"]}],
+        "output": [{"id": "output", "address": "-", "options": ["-f", "null"]}],
+        "placement": {"capacity": {"gpu_sessions": {GPU_FIXTURE: {"encode": 1, "decode": 1}}}},
+    }
+
+
+def verify_gpu_reservations(leader):
+    resources = "/api/v3/cluster/node/4/resources"
+    assert leader.request("GET", resources, auth=False)[0] in (401, 403)
+
+    def report():
+        status, value = leader.request("GET", resources)
+        return value if status == 200 else None
+
+    observed = eventually(report, "worker did not report resource capacity")
+    assert observed["observed_ms"] > 0 and GPU_FIXTURE not in observed["capacity"]["gpu_sessions"]
+    leader.call("GET", "/node/9999/resources", expected=404)
+    invalid = gpu_job("invalid-gpu")
+    invalid["placement"]["capacity"]["gpu_sessions"][GPU_FIXTURE]["encode"] = 1025
+    leader.call("POST", "/process", invalid, expected=400)
+    config = gpu_job("reserved-gpu")
+    leader.call("POST", "/process", config)
+    job = leader.call("GET", "/process/reserved-gpu")
+    assert job["placement"]["capacity"]["gpu_sessions"] == config["placement"]["capacity"]["gpu_sessions"]
+    assert job["assignment"] is None
+    preview = leader.call("PUT", "/reallocation", {"id": "reserved-gpu", "node": 4, "dry_run": True})
+    assert preview["eligible_nodes"] == []
+    leader.call("DELETE", "/process/reserved-gpu")
+    print("GPU session limits reject invalid counts and require a visible device.", flush=True)
 
 
 def verify_placement_groups(leader, fixture, link_to_worker):
@@ -541,6 +577,8 @@ def exercise(binary, root, upgrade_from=None, go_reference=None):
             "peers": peer_list(node), "bootstrap": [1, 2, 3] if node == 1 else [],
             "certificate": str(root / f"{node}.pem"), "private_key": str(root / f"{node}.key"),
             "ca": str(root / "ca.pem"),
+            **({"gpu_sessions": {GPU_FIXTURE: {"encode": 1}}}
+               if node == 4 and upgrade_from is None else {}),
         })
         for node, api, raft in zip(ids, api_ports, raft_ports)
     }
@@ -556,6 +594,8 @@ def exercise(binary, root, upgrade_from=None, go_reference=None):
         if go_reference is not None:
             compare_go_cluster(go_reference, root / "go-reference", leader_node)
         if upgrade_from is not None:
+            old_resource_status, _ = leader_node.request("GET", "/api/v3/cluster/node/2/resources")
+            assert old_resource_status in (200, 404, 503)
             leader_node.call("PUT", "/db/kv/pre-upgrade", {"value": "retained"})
             for index in range(68):
                 leader_node.call("PUT", f"/db/kv/pre-upgrade-{index}", {"value": index})
@@ -567,6 +607,8 @@ def exercise(binary, root, upgrade_from=None, go_reference=None):
                 member.binary = binary
                 options = json.loads(member.options.read_text())
                 set_enrollment_windows(options["peers"])
+                if voter == 4:
+                    options["gpu_sessions"] = {GPU_FIXTURE: {"encode": 1}}
                 member.options.write_text(json.dumps(options))
                 member.start()
                 leader_node = eventually(leader, "no quorum after rolling upgrade")
@@ -585,6 +627,14 @@ def exercise(binary, root, upgrade_from=None, go_reference=None):
                         assert status in (404, 409), (status, problem)
                         if status == 409:
                             assert "support relocation cancellation" in " ".join(problem["details"])
+                        status, problem = leader_node.request("POST", "/api/v3/cluster/process",
+                                                              gpu_job("mixed-version-gpu"))
+                        assert status == (409 if old_resource_status == 404 else 200), (status, problem)
+                        if status == 409:
+                            assert "support GPU session reservations" in " ".join(problem["details"])
+                            print("Mixed-version cluster rejected a GPU session reservation.", flush=True)
+                        else:
+                            leader_node.call("DELETE", "/process/mixed-version-gpu")
                 assert leader_node.call("GET", "/db/kv/pre-upgrade")["value"] == "retained"
                 assert leader_node.call("GET", "/db/kv/pre-upgrade-67")["value"] == 67
                 leader_node.call("PUT", f"/db/kv/upgrade-step-{voter}", {"value": voter})
@@ -800,6 +850,7 @@ def exercise(binary, root, upgrade_from=None, go_reference=None):
             "output": [{"id": "output", "address": "-", "options": ["-threads", "1", "-f", "null"]}],
         }
         verify_placement_groups(leader_node, video_config, links[leader_node.id, 4])
+        verify_gpu_reservations(leader_node)
         started = time.monotonic()
         leader_node.call("POST", "/process", video_config)
         original = eventually(lambda: media_running(leader_node, 4), "learner never ran FFmpeg")

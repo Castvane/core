@@ -49,10 +49,39 @@ pub struct Capacity {
     pub memory: u64,
     pub processes: u64,
     pub gpu_memory: BTreeMap<String, u64>,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub gpu_sessions: BTreeMap<String, CodecSessions>,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct CodecSessions {
+    pub encode: u16,
+    pub decode: u16,
+}
+
+pub(super) fn valid_gpu_sessions(devices: &BTreeMap<String, CodecSessions>) -> bool {
+    devices.len() <= 16
+        && devices.iter().all(|(id, sessions)| {
+            id.len() <= 128
+                && valid_key(id)
+                && !id.chars().any(char::is_whitespace)
+                && (sessions.encode != 0 || sessions.decode != 0)
+                && sessions.encode <= 1024
+                && sessions.decode <= 1024
+        })
 }
 
 impl Capacity {
     pub fn reserve(&mut self, request: &Self) -> Option<()> {
+        self.deduct(request, false)
+    }
+
+    fn charge_assignment(&mut self, request: &Self) -> Option<()> {
+        self.deduct(request, true)
+    }
+
+    fn deduct(&mut self, request: &Self, assigned: bool) -> Option<()> {
         let cpu = self.cpu.checked_sub(request.cpu)?;
         let memory = self.memory.checked_sub(request.memory)?;
         let processes = self.processes.checked_sub(request.processes)?;
@@ -61,11 +90,27 @@ impl Capacity {
             let available = gpu_memory.get_mut(device)?;
             *available = available.checked_sub(*required)?;
         }
+        let mut gpu_sessions = self.gpu_sessions.clone();
+        for (device, required) in &request.gpu_sessions {
+            if assigned {
+                // Existing leases still count on devices that report reduced capacity.
+                // Missing devices must not stop unrelated jobs from using other resources.
+                if let Some(available) = gpu_sessions.get_mut(device) {
+                    available.encode = available.encode.saturating_sub(required.encode);
+                    available.decode = available.decode.saturating_sub(required.decode);
+                }
+            } else {
+                let available = gpu_sessions.get_mut(device)?;
+                available.encode = available.encode.checked_sub(required.encode)?;
+                available.decode = available.decode.checked_sub(required.decode)?;
+            }
+        }
         *self = Self {
             cpu,
             memory,
             processes,
             gpu_memory,
+            gpu_sessions,
         };
         Some(())
     }
@@ -109,6 +154,10 @@ pub struct Requirements {
 }
 
 impl Requirements {
+    pub(crate) fn gpu_sessions_valid(&self) -> bool {
+        valid_gpu_sessions(&self.capacity.gpu_sessions)
+    }
+
     pub(crate) fn has_groups(&self) -> bool {
         self.affinity.is_some() || self.failure_domain_group.is_some()
     }
@@ -279,6 +328,8 @@ pub struct Data {
     pub last_rebalance_ms: u64,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub relocation_cancellation_used: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub gpu_sessions_used: bool,
 }
 
 impl Data {
@@ -303,6 +354,27 @@ impl Data {
             assignment["node"].as_u64() == Some(id)
                 || assignment["relocate_to"].as_u64() == Some(id)
         })
+    }
+
+    pub(super) fn remaining_capacity(
+        &self,
+        key: &str,
+        node: u64,
+        job: &Job,
+        capacity: &Capacity,
+    ) -> Option<Capacity> {
+        let mut free = capacity.clone();
+        for (other_key, record) in self.records(Collection::Process) {
+            if other_key != key
+                && let Ok(other) = serde_json::from_value::<Job>(record.value.clone())
+                && let Some(assignment) = other.assignment
+                && assignment.node == node
+            {
+                free.charge_assignment(&assignment.resources)?;
+            }
+        }
+        free.reserve(&job.requirements.capacity)?;
+        Some(free)
     }
 
     pub(super) fn placement_allows(&self, key: &str, job: &Job, id: u64, now: u64) -> bool {
@@ -386,6 +458,18 @@ impl Data {
         if matches!(command.action, Action::CancelRelocation { .. }) {
             self.relocation_cancellation_used = true;
         }
+        // Older members discard GPU session fields when replaying a process write.
+        if let Action::Put {
+            collection: Collection::Process,
+            value,
+            ..
+        } = &command.action
+            && value["requirements"]["capacity"]["gpu_sessions"]
+                .as_object()
+                .is_some_and(|devices| !devices.is_empty())
+        {
+            self.gpu_sessions_used = true;
+        }
         let mut candidate = self.clone();
         let result = candidate.mutate(revision, &command.action);
         if matches!(result, Applied::Updated(_)) {
@@ -420,7 +504,7 @@ impl Data {
                     let Ok(mut job) = serde_json::from_value::<Job>(value) else {
                         return Applied::Invalid;
                     };
-                    if !job.requirements.groups_valid() {
+                    if !job.requirements.groups_valid() || !job.requirements.gpu_sessions_valid() {
                         return Applied::Invalid;
                     }
                     let configured_zone = job.config["zone"].as_str().unwrap_or_default();
@@ -622,22 +706,10 @@ impl Data {
                     if !self.placement_allows(key, &job, *node, *now_ms) {
                         return Applied::Conflict;
                     }
-                    let mut free = capacity.clone();
-                    for (other, entry) in self.records(Collection::Process) {
-                        if other == key {
-                            continue;
-                        }
-                        let reservation = serde_json::from_value::<Job>(entry.value.clone())
-                            .ok()
-                            .and_then(|j| j.assignment)
-                            .filter(|a| a.node == *node);
-                        if let Some(reservation) = reservation
-                            && free.reserve(&reservation.resources).is_none()
-                        {
-                            return Applied::Conflict;
-                        }
-                    }
-                    if free.reserve(&job.requirements.capacity).is_none() {
+                    if self
+                        .remaining_capacity(key, *node, &job, capacity)
+                        .is_none()
+                    {
                         return Applied::Conflict;
                     }
                     if !same {
@@ -1232,6 +1304,7 @@ mod tests {
             memory: 1024,
             processes: 2,
             gpu_memory: BTreeMap::from([("nvidia-test".into(), 128)]),
+            ..Capacity::default()
         };
         let before = available.clone();
         let mut request = Capacity {
@@ -1239,6 +1312,7 @@ mod tests {
             memory: 16,
             processes: 1,
             gpu_memory: BTreeMap::from([("intel-other".into(), 64)]),
+            ..Capacity::default()
         };
         assert!(available.reserve(&request).is_none());
         assert_eq!(available, before);
@@ -1246,5 +1320,167 @@ mod tests {
         available.reserve(&request).unwrap();
         assert_eq!(available.gpu_memory["nvidia-test"], 32);
         assert!(available.reserve(&request).is_none());
+    }
+
+    #[test]
+    fn codec_sessions_are_reserved_by_device_until_the_source_is_fenced() {
+        let mut state = Data::default();
+        let put = |collection, key: &str, value, expected| Action::Put {
+            collection,
+            key: key.into(),
+            value,
+            expected: Some(expected),
+        };
+        assert!(matches!(
+            apply(
+                &mut state,
+                1,
+                put(Collection::Node, "1", serde_json::json!({}), 0)
+            ),
+            Applied::Updated(1)
+        ));
+        let configuration = |id: &str, device: &str, encode, decode, desired| {
+            serde_json::json!({
+                "config":{"id":id},"desired":desired,"requirements":{"capacity":{
+                    "gpu_sessions":{device:{"encode":encode,"decode":decode}}
+                }}
+            })
+        };
+        assert!(matches!(
+            apply(
+                &mut state,
+                2,
+                put(
+                    Collection::Process,
+                    "bad",
+                    configuration("bad", "gpu-a", 1025, 0, true),
+                    0
+                )
+            ),
+            Applied::Invalid
+        ));
+        assert!(state.gpu_sessions_used);
+        for (index, id, device, encode, decode) in [
+            (2, "first", "gpu-a", 1, 0),
+            (3, "second", "gpu-a", 1, 0),
+            (4, "decode", "gpu-a", 0, 1),
+            (5, "other", "gpu-b", 1, 0),
+        ] {
+            assert!(matches!(
+                apply(
+                    &mut state,
+                    index,
+                    put(
+                        Collection::Process,
+                        id,
+                        configuration(id, device, encode, decode, true),
+                        0
+                    )
+                ),
+                Applied::Updated(_)
+            ));
+        }
+        let capacity = Capacity {
+            processes: 8,
+            gpu_sessions: BTreeMap::from([
+                (
+                    "gpu-a".into(),
+                    CodecSessions {
+                        encode: 1,
+                        decode: 1,
+                    },
+                ),
+                (
+                    "gpu-b".into(),
+                    CodecSessions {
+                        encode: 1,
+                        decode: 0,
+                    },
+                ),
+            ]),
+            ..Capacity::default()
+        };
+        let assign = |key: &str, revision, node, now_ms| Action::Assign {
+            key: key.into(),
+            revision,
+            node,
+            now_ms,
+            expires_ms: now_ms + 8000,
+            capacity: capacity.clone(),
+        };
+        assert!(matches!(
+            apply(&mut state, 6, assign("first", 2, 1, 1000)),
+            Applied::Updated(6)
+        ));
+        assert!(matches!(
+            apply(&mut state, 7, assign("second", 3, 1, 1000)),
+            Applied::Conflict
+        ));
+        assert!(matches!(
+            apply(&mut state, 8, assign("decode", 4, 1, 1000)),
+            Applied::Updated(8)
+        ));
+        assert!(matches!(
+            apply(&mut state, 9, assign("other", 5, 1, 1000)),
+            Applied::Updated(9)
+        ));
+        assert!(matches!(
+            apply(&mut state, 10, assign("first", 2, 1, 3000)),
+            Applied::Updated(10)
+        ));
+        let reservation = &state.get(Collection::Process, "first").unwrap().value["assignment"];
+        assert_eq!(reservation["epoch"], 6);
+        assert_eq!(
+            reservation["resources"]["gpu_sessions"]["gpu-a"]["encode"],
+            1
+        );
+        assert!(matches!(
+            apply(
+                &mut state,
+                11,
+                put(
+                    Collection::Process,
+                    "first",
+                    configuration("first", "gpu-b", 1, 0, true),
+                    2
+                )
+            ),
+            Applied::Conflict
+        ));
+        assert!(matches!(
+            apply(
+                &mut state,
+                12,
+                put(
+                    Collection::Process,
+                    "first",
+                    configuration("first", "gpu-a", 1, 0, false),
+                    2
+                )
+            ),
+            Applied::Updated(12)
+        ));
+        assert!(matches!(
+            apply(&mut state, 13, assign("first", 12, 0, 13_999)),
+            Applied::Conflict
+        ));
+        assert!(matches!(
+            apply(&mut state, 14, assign("second", 3, 1, 13_999)),
+            Applied::Conflict
+        ));
+        assert!(matches!(
+            apply(&mut state, 15, assign("first", 12, 0, 14_000)),
+            Applied::Updated(15)
+        ));
+        assert!(matches!(
+            apply(&mut state, 16, assign("second", 3, 1, 14_000)),
+            Applied::Updated(16)
+        ));
+        let restored: Data = serde_json::from_slice(&serde_json::to_vec(&state).unwrap()).unwrap();
+        assert!(restored.gpu_sessions_used);
+        assert_eq!(
+            restored.get(Collection::Process, "second").unwrap().value["assignment"]["epoch"],
+            16
+        );
     }
 }

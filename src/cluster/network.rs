@@ -49,11 +49,13 @@ const MAX_MESSAGE: usize = 1_048_576;
 pub(super) const VERSION: &str = "/internal/cluster/v1";
 const PLACEMENT_GROUPS_PATH: &str = "/placement/groups";
 const RELOCATION_CANCEL_PATH: &str = "/placement/cancel-relocation";
+const GPU_SESSIONS_PATH: &str = "/placement/gpu-sessions";
 
 #[derive(Clone, Copy)]
 pub(super) enum PlacementFeature {
     Groups,
     CancelRelocation,
+    GpuSessions,
 }
 
 #[derive(Clone)]
@@ -97,6 +99,7 @@ impl Network {
         let path = match feature {
             PlacementFeature::Groups => PLACEMENT_GROUPS_PATH,
             PlacementFeature::CancelRelocation => RELOCATION_CANCEL_PATH,
+            PlacementFeature::GpuSessions => GPU_SESSIONS_PATH,
         };
         self.client()
             .get(format!("{}{VERSION}{path}", peer.address))
@@ -299,6 +302,10 @@ pub async fn serve(
                 )
                 .route(
                     RELOCATION_CANCEL_PATH,
+                    axum::routing::get(|| async { StatusCode::NO_CONTENT }),
+                )
+                .route(
+                    GPU_SESSIONS_PATH,
                     axum::routing::get(|| async { StatusCode::NO_CONTENT }),
                 )
                 .route(

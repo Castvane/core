@@ -938,6 +938,7 @@ fn cluster_paths(spec: &mut Value) {
         ("/node/{id}/version", &["get"][..]),
         ("/node/{id}/files", &["get"][..]),
         ("/node/{id}/process", &["get"][..]),
+        ("/node/{id}/resources", &["get"][..]),
         ("/fs/{storage}", &["get"][..]),
         ("/node/{id}/state", &["get", "put"][..]),
         ("/node/{id}/fs", &["put"][..]),
@@ -1020,8 +1021,35 @@ fn cluster_paths(spec: &mut Value) {
         "type":"object",
         "properties":{
             "affinity":{"type":["string","null"],"minLength":1,"maxLength":128,"description":"Jobs in this group use the same node within a process domain"},
-            "failure_domain_group":{"type":["string","null"],"minLength":1,"maxLength":128,"description":"Jobs in this group use distinct failure_domain node labels within a process domain"}
+            "failure_domain_group":{"type":["string","null"],"minLength":1,"maxLength":128,"description":"Jobs in this group use distinct failure_domain node labels within a process domain"},
+            "capacity":{"$ref":"#/components/schemas/ClusterCapacity"}
         }
+    });
+    spec["components"]["schemas"]["ClusterCapacity"] = json!({
+        "type":"object","properties":{
+            "cpu":{"type":"integer","minimum":0,"description":"Millicores"},
+            "memory":{"type":"integer","minimum":0,"description":"Bytes"},
+            "processes":{"type":"integer","minimum":0},
+            "gpu_memory":{"type":"object","additionalProperties":{"type":"integer","minimum":0}},
+            "gpu_sessions":{"type":"object","maxProperties":16,
+                "propertyNames":{"type":"string","minLength":1,"maxLength":128,"pattern":"^\\S+$"},
+                "additionalProperties":{"type":"object","additionalProperties":false,
+                    "properties":{"encode":{"type":"integer","minimum":0,"maximum":1024,"default":0},
+                                  "decode":{"type":"integer","minimum":0,"maximum":1024,"default":0}},
+                    "anyOf":[{"required":["encode"],"properties":{"encode":{"minimum":1}}},
+                             {"required":["decode"],"properties":{"decode":{"minimum":1}}}]},
+                "description":"Declared encode and decode session counts keyed by GPU identifier."}
+        }
+    });
+    let resources = &mut spec["paths"]["/api/v3/cluster/node/{id}/resources"]["get"];
+    resources["description"] = json!(
+        "Read recent node capacity telemetry. GPU session counts are operator-defined totals advertised for visible GPU identifiers."
+    );
+    resources["parameters"][0]["schema"] = json!({"type":"integer","minimum":1});
+    resources["responses"]["200"] = json!({
+        "description":"Recent node capacity",
+        "content":{"application/json":{"schema":{"type":"object","required":["observed_ms","capacity"],
+            "properties":{"observed_ms":{"type":"integer","minimum":0},"capacity":{"$ref":"#/components/schemas/ClusterCapacity"}}}}}
     });
     spec["paths"]["/api/v3/cluster/node/{id}/state"]["put"]["requestBody"] = json!({
     "required":true,"content":{"application/json":{"schema":{"oneOf":[
@@ -1040,7 +1068,7 @@ fn cluster_paths(spec: &mut Value) {
             "type":"object","properties":{"placement":{"$ref":"#/components/schemas/ClusterPlacement"}}
         }}}});
         operation["description"] = json!(
-            "Create or update a process on the cluster leader. Placement groups require support from every current member. A process with a lease must stop and release it before changing groups."
+            "Create or update a process on the cluster leader. Placement groups and GPU session requests require support from every current member. A process with a lease must stop and release it before changing groups or reservations."
         );
     }
     cluster_iam_paths(spec);

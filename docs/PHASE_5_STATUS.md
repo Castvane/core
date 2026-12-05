@@ -20,6 +20,8 @@ Pipeline affinity and failure-domain groups are scoped to a process domain. The 
 
 Administrators can cancel a pending manual or automatic relocation using its process revision and lease epoch. The source retains its reservation and may renew the same lease. Every member must support the cancellation command before the leader submits it. [Relocation cancellation](CLUSTER.md#cancel-a-pending-relocation)
 
+Workers can advertise per-device encode and decode session limits. The scheduler accounts for explicitly declared GPU sessions alongside existing resource reservations. A worker without the requested visible device and configured slots is ineligible. Driver enforcement and physical GPU acceptance are separate. [GPU session configuration](CLUSTER.md#reserve-hardware-codec-sessions)
+
 The worker starts a configured process only while it holds a matching committed assignment and a valid lease. The process supervisor rechecks the deadline while the process is running. The leader waits through the prior lease and a safety interval before assigning a different owner. Remote progress is accepted only for a matching epoch. Unreachable nodes lose lease renewals. Optional CPU, memory and GPU pressure rebalancing retires leases and records a single destination and cooldown in Raft. Draining blocks new placements and old leases expire. Relocation restarts a process at its destination. These guarantees assume synchronized clocks and a responsive supervisor. External publishers and destinations may require their own fencing.
 
 Cluster-managed account and policy checks use quorum-backed fencing even on followers. Tokens remain node-local. Both standard and cluster IAM routes use replicated accounts. Delegated mutations check the acting identity’s committed revision, and administrators can revoke sessions across members. Aliases project as an ordered cluster overlay and zones project into worker process databases. Remote filesystem operations connect to the assigned node over mutually authenticated TLS. Node-local media remains on its original node.
@@ -30,7 +32,7 @@ Cluster paths are under /api/v3/cluster. Administrator authorization and the exi
 
 | Group | Implemented |
 | --- | --- |
-| Topology | GET root, health, snapshot indices, deployments, node list, node detail, live node build metadata, node process list and node state |
+| Topology | GET root, health, snapshot indices, deployments, node list, node detail, live node build metadata, node resource capacity, node process list and node state |
 | Membership | POST preprovisioned node enrollment with optional deadline, PUT replacement voter set, targeted leadership transfer, node drain and disable, and removal of drained voters and learners. A departing leader hands leadership off after committing its removal. Voter-set replacement also checks drain state and outstanding assignments. |
 | Process | GET, POST, PUT and DELETE definitions; configuration, sampled state, reports, probe, playback origin and metadata; command, relocation, cancellation, and read-only placement preview |
 | Filesystem | Member file inventory, aggregate storage listing, node mount listing, ranged GET, HEAD, PUT up to 1 MiB, DELETE, and per-node copy and move |
@@ -56,7 +58,6 @@ First-party UI acceptance remains open for the Castvane UI. With a disposable cl
 
 ## Open Phase 5 work
 
-- Per-device encoder and decoder session limits.
 - Distributed certificate issuance and renewal leadership. Cluster mode uses externally coordinated public TLS certificates and declines built-in automatic ACME.
 - Legacy playback redirects, cross-node process references and automatic zone routing.
 - Legacy binary snapshot download and remaining response-shape differences. Use the supported member backup commands for private restoration data. The Go /v1/* wire protocol and mixed Go/Rust Raft membership are outside scope.

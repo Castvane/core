@@ -43,6 +43,28 @@ To reproduce the local four-node deployment with generated TLS material and real
 
 Advertise verified hardware encoders through the node.hardware_encoders setting. Workers check visible GPU inventory and FFmpeg's compiled encoder list before advertising them. Specify GPU memory by discovered device identifier under placement.capacity.gpu_memory. Validate the actual device and encoder with the intended FFmpeg command on each hardware target.
 
+### Reserve hardware codec sessions
+
+Set `gpu_sessions` in the cluster JSON file of each worker that provides hardware encoding or decoding. Use identifiers from the worker's GPU inventory. The following worker can reserve two encodes and four decodes on the named device.
+
+```json
+{"gpu_sessions":{"GPU-example":{"encode":2,"decode":4}}}
+```
+
+In the cluster process configuration, declare how many sessions the FFmpeg arguments use on each device. Include input decoders and each output encoder where applicable.
+
+```json
+{"placement":{"capacity":{"gpu_sessions":{"GPU-example":{"encode":1,"decode":1}}}}}
+```
+
+Each map supports up to 16 device identifiers. Counts are integers from 0 to 1024. At least one count per device must be positive. An omitted `encode` or `decode` count is zero. Configure the FFmpeg command to select the same device as the reservation. When a job requests a specific GPU identifier, eligible workers must report that identifier. Choose a placement compatible with the identifiers available on the failover workers.
+
+Cluster placement accounts for declared encoder and decoder sessions separately. The source lease holds its reservations until the scheduler clears or replaces it after fencing. A worker only advertises limits for devices currently visible in its GPU inventory. Use `GET /api/v3/cluster/node/{id}/resources` as an administrator to inspect recent advertised capacity. The response includes the sample time and total capacity by device. A missing sample returns 503.
+
+Set limits from verified hardware and driver capacity. Jobs without a session declaration retain legacy scheduling behavior. The reservation does not configure FFmpeg device selection, enforce driver quotas, or account for external workloads. Drain the worker and wait for its assignments to clear before restarting it with new limits. Stop a job and let its lease clear before changing its GPU reservation.
+
+Upgrade every cluster member before submitting the first reservation. Once a reservation command has entered the Raft log, new members must support GPU session reservations. A downgrade requires restoring a backup taken before the first reservation command into an isolated cluster.
+
 ### Placement groups
 
 - Set `placement.affinity` to a shared name to run pipeline stages on the same node. The first active lease anchors the group. A stage that cannot run on that node waits for a compatible placement.

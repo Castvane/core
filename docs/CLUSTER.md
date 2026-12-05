@@ -67,7 +67,7 @@ Upgrade every cluster member before submitting the first reservation. Once a res
 
 ### Connect jobs across workers
 
-Use the existing input reference syntax `#source:output=playlist`. Add a `shared_outputs` map to the producer's cluster process configuration when the consumer can run on a different worker. Each key is the ID of an existing producer output. Each value is the corresponding reader URL reachable from the consumer nodes.
+Use the existing input reference syntax `#source:output=playlist`. For a cross-node reference, Core can discover a reader URL for a supported static storage output, or you can set it explicitly through the producer's `shared_outputs` map. Each key is the ID of an existing producer output. Each value is the corresponding reader URL reachable from the consumer nodes.
 
 ```json
 {"id":"source","shared_outputs":{"playlist":"https://media.example.test/live/index.m3u8"}}
@@ -81,9 +81,11 @@ Maintain the producer's existing output configuration. The reader URL can point 
 
 Reader URLs accept up to 2048 bytes. Configure up to 32 outputs per producer. Use a routable host and keep credentials, query strings, and fragments out of the reader URL. Consumer inputs still pass through the worker's FFmpeg input policy. The process detail route shows `shared_outputs` when configured. The committed consumer configuration retains its `#` reference.
 
-A consumer waits when a producer has no eligible lease or when a cross-node output lacks a configured reader URL. A consumer's deadline is limited by the earliest producer lease in its dependency chain. When a producer relocates or stops, the worker fences the previous consumer execution. A fresh producer epoch can start a new consumer execution on the existing consumer placement. Configure reconnect options for media startup and transient availability. The scheduler checks ownership independently of whether a reader URL currently serves playable media.
+A consumer waits when a producer has no eligible lease or when Core cannot resolve a cross-node reader. A consumer's deadline is limited by the earliest producer lease in its dependency chain. When a producer relocates or stops, the worker fences the previous consumer execution. A fresh producer epoch can start a new consumer execution on the existing consumer placement. Configure reconnect options for media startup and transient availability. The scheduler checks ownership independently of whether a reader URL currently serves playable media.
 
-Provide reachable media delivery for every possible producer worker. A shared reader URL must continue to point to the correct output after relocation. Castvane does not automatically relay local files or rewrite worker-local transport addresses for these references. Shared HLS delivery was tested with FFmpeg on the four-node fixture.
+For automatic discovery, set `playback_origin` to an HTTPS origin that serves each worker's public media paths. Use a static path such as `{fs:disk}/stream/index.m3u8` or `{memfs}/stream/index.m3u8` for the producer output. Disk paths include the producer domain when set. Memory paths are under `/memfs`. On relocation, the consumer resolves the path against the new producer's origin. Discovered reads require TLS certificate verification, and the consumer still goes through its FFmpeg input policy and the worker's media access policy. Configure the trust chain on the consumer and avoid conflicting aliases or mount paths at the configured origin.
+
+An explicit `shared_outputs` entry takes precedence. Use it for dynamic filenames, tee outputs, remote mounts and transport endpoints that have a separate reader URL. Provide reachable media delivery for every eligible producer worker. Use a shared reader URL that continues to serve the correct output after relocation.
 
 Upgrade every cluster member before creating or editing reference configurations. Configuration requests reject missing processes or outputs, mismatched domains and dependency cycles. New members must support the feature after a reference configuration command has entered the Raft log. A downgrade requires restoring an earlier backup into an isolated cluster.
 

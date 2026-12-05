@@ -123,7 +123,7 @@ impl Cluster {
                                 if let Some(assignment) = &job.assignment
                                     && assignment.node == node.id
                                     && state.leased_placement_allows(id, job, node.id, high_water)
-                                    && let Some(projection) = project(&state, &jobs, id, job, high_water)
+                                    && let Some(projection) = project(&state, &jobs, &node.peers, id, job, high_water)
                                     && let Some(remaining) = projection.expires_ms.checked_sub(high_water.saturating_add(1500))
                                     && (200..=30_000).contains(&remaining)
                                 {

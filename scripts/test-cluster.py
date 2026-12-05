@@ -2,7 +2,7 @@
 """Run a disposable four-node mTLS cluster with real FFmpeg workloads."""
 
 import argparse
-from contextlib import ExitStack
+from contextlib import ExitStack, contextmanager
 from datetime import datetime
 from functools import partial
 from http.client import HTTPConnection, HTTPSConnection
@@ -297,83 +297,122 @@ class FixtureMediaHandler(SimpleHTTPRequestHandler):
     def log_message(self, _format, *_args):
         pass
 
+    def handle(self):
+        try:
+            super().handle()
+        except (BrokenPipeError, ConnectionResetError):
+            # A fenced FFmpeg process may close its connection mid-response.
+            pass
 
-def verify_process_references(leader, consumer, root):
-    directory = root / "shared-reference-media"
-    directory.mkdir()
+
+@contextmanager
+def fixture_playback(root):
     # Select a routable interface without sending traffic to an external service.
     with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as probe:
         probe.connect(("192.0.2.1", 9))
         address = probe.getsockname()[0]
-    with ThreadingHTTPServer((address, 0), partial(FixtureMediaHandler, directory=directory)) as media:
-        serve = threading.Thread(target=media.serve_forever, daemon=True)
-        serve.start()
-        try:
-            url = f"http://{address}:{media.server_port}/source.m3u8"
-            source = {
-                "id": "shared-source", "autostart": True, "placement": {"node": 4},
-                "input": [{"id": "video", "address": "testsrc2=size=128x72:rate=25",
-                           "options": ["-re", "-f", "lavfi"]}],
-                "output": [{"id": "hls", "address": str(directory / "source.m3u8"),
-                            "options": ["-threads", "1", "-c:v", "mpeg2video", "-g", "25",
-                                        "-f", "hls", "-hls_time", "1", "-hls_start_number_source",
-                                        "epoch", "-hls_flags", "temp_file+delete_segments"]}],
-                "shared_outputs": {"hls": url},
-            }
-            sink = {
-                "id": "shared-sink", "autostart": True, "placement": {"node": consumer.id},
-                "reconnect": True, "reconnect_delay_seconds": 1, "reconnect_max_retries": 30,
-                "input": [{"id": "linked", "address": "#shared-source:output=hls:source=http"}],
-                "output": [{"id": "decoded", "address": "-", "options": ["-threads", "1", "-f", "null"]}],
-            }
-            leader.call("POST", "/process", sink, expected=400)
-            leader.call("POST", "/process", {**source, "shared_outputs": {"hls": "http://127.0.0.1/feed"}},
-                        expected=400)
-            leader.call("POST", "/process", source)
-            assert leader.call("GET", "/process/shared-source")["shared_outputs"] == {"hls": url}
-            leader.call("POST", "/process", sink)
-            leader.call("PUT", "/process/shared-source", {
-                "input": [{"id": "video", "address": "#shared-sink:output=decoded"}],
-            }, expected=400)
-            assert leader.call("GET", "/process/shared-sink/config")["input"][0]["address"] == sink["input"][0]["address"]
-            state_path = "/api/v3/process/shared-sink/state"
-            before = eventually(lambda: media_running(leader, consumer.id, "shared-sink"),
-                                "cross-node consumer did not decode the producer HLS")
+    certificate = root / "fixture-playback.pem"
+    key = root / "fixture-playback.key"
+    openssl("req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:P-256",
+            "-noenc", "-subj", "/CN=Playback fixture", "-days", "1", "-addext",
+            f"subjectAltName=IP:{address}", "-keyout", key, "-out", certificate)
+    context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    context.minimum_version = ssl.TLSVersion.TLSv1_2
+    context.load_cert_chain(certificate, key)
+    with ExitStack() as servers:
+        origins = {}
+        for node in (3, 4):
+            directory = root / f"node-{node}" / "media"
+            server = servers.enter_context(ThreadingHTTPServer(
+                (address, 0), partial(FixtureMediaHandler, directory=directory)))
+            server.socket = context.wrap_socket(server.socket, server_side=True)
+            worker = threading.Thread(target=server.serve_forever, daemon=True)
+            worker.start()
+            servers.callback(worker.join, 3)
+            servers.callback(server.shutdown)
+            origins[node] = f"https://{address}:{server.server_port}"
+        yield origins, certificate
+
+
+def verify_process_references(leader, consumer, root, origins, certificate):
+    url = origins[4] + "/cluster-source.m3u8"
+    try:
+        source = {
+            "id": "shared-source", "autostart": True, "placement": {"node": 4},
+            "input": [{"id": "video", "address": "testsrc2=size=128x72:rate=25",
+                       "options": ["-re", "-f", "lavfi"]}],
+            "output": [{"id": "hls", "address": "{fs:disk}/cluster-source.m3u8",
+                        "options": ["-threads", "1", "-c:v", "mpeg2video", "-g", "25",
+                                    "-f", "hls", "-hls_time", "1", "-hls_start_number_source",
+                                    "epoch", "-hls_flags", "temp_file+delete_segments"]}],
+            "shared_outputs": {"hls": url},
+        }
+        sink = {
+            "id": "shared-sink", "autostart": True, "placement": {"node": consumer.id},
+            "reconnect": True, "reconnect_delay_seconds": 1, "reconnect_max_retries": 30,
+            "input": [{"id": "linked", "address": "#shared-source:output=hls:source=https",
+                       "options": ["-ca_file", str(certificate), "-tls_verify", "1"]}],
+            "output": [{"id": "decoded", "address": "-", "options": ["-threads", "1", "-f", "null"]}],
+        }
+        leader.call("POST", "/process", sink, expected=400)
+        leader.call("POST", "/process", {**source, "shared_outputs": {"hls": "http://127.0.0.1/feed"}},
+                    expected=400)
+        leader.call("POST", "/process", source)
+        assert leader.call("GET", "/process/shared-source")["shared_outputs"] == {"hls": url}
+        leader.call("POST", "/process", sink)
+        leader.call("PUT", "/process/shared-source", {
+            "input": [{"id": "video", "address": "#shared-sink:output=decoded"}],
+        }, expected=400)
+        assert leader.call("GET", "/process/shared-sink/config")["input"][0]["address"] == sink["input"][0]["address"]
+        state_path = "/api/v3/process/shared-sink/state"
+        before = eventually(lambda: media_running(leader, consumer.id, "shared-sink"),
+                            "cross-node consumer did not decode the producer HLS")
+        status, state = consumer.request("GET", state_path)
+        assert status == 200 and state["pid"] > 0
+        previous_pid = state["pid"]
+
+        leader.call("PUT", "/process/shared-source", {"shared_outputs": {}})
+        assert "shared_outputs" not in leader.call("GET", "/process/shared-source")
+
+        def fenced():
             status, state = consumer.request("GET", state_path)
-            assert status == 200 and state["pid"] > 0
-            previous_pid = state["pid"]
+            return status == 404 or (status == 200 and state["pid"] != previous_pid)
 
-            leader.call("PUT", "/reallocation", {"id": "shared-source", "node": 3})
-
-            def fenced():
-                status, state = consumer.request("GET", state_path)
-                return status == 404 or (status == 200 and state["pid"] != previous_pid)
-
-            eventually(fenced, "consumer kept running under the previous producer lease")
-            eventually(lambda: media_running(leader, 3, "shared-source"), "producer relocation did not complete")
-            after = eventually(lambda: media_running(leader, consumer.id, "shared-sink"),
-                               "consumer did not reconnect after producer relocation")
-            assert after["assignment"]["epoch"] == before["assignment"]["epoch"]
+        eventually(fenced, "consumer did not replace its explicit reader")
+        def running_with_discovered_reader():
             status, state = consumer.request("GET", state_path)
-            assert status == 200 and state["pid"] > 0 and state["pid"] != previous_pid
-            leader.call("PUT", "/process/shared-source/command", {"command": "stop"})
-            eventually(lambda: consumer.request("GET", state_path)[0] == 404,
-                       "consumer did not stop when the producer stopped")
-            leader.call("PUT", "/process/shared-sink/command", {"command": "stop"})
-            for name in ("shared-source", "shared-sink"):
-                eventually(lambda: leader.call("GET", f"/process/{name}")["assignment"] is None,
-                           f"{name} lease was not cleared")
-                leader.call("DELETE", f"/process/{name}")
-            print("Cross-node HLS references decoded and fenced across producer relocation and stop.", flush=True)
-        except AssertionError:
-            for name in ("shared-source", "shared-sink"):
-                for resource in ("state", "report"):
-                    status, payload = leader.request("GET", f"/api/v3/cluster/process/{name}/{resource}")
-                    print(f"{name} {resource} ({status}): {str(payload)[-4000:]}", flush=True)
-            raise
-        finally:
-            media.shutdown()
-            serve.join(timeout=3)
+            if status == 200 and state["pid"] > 0 and state["pid"] != previous_pid:
+                return state["pid"] if media_running(leader, consumer.id, "shared-sink") else None
+            return None
+
+        previous_pid = eventually(running_with_discovered_reader,
+                                  "consumer did not decode using the first discovered reader")
+        leader.call("PUT", "/reallocation", {"id": "shared-source", "node": 3})
+        eventually(fenced, "consumer kept running under the previous producer lease")
+        eventually(lambda: media_running(leader, 3, "shared-source"), "producer relocation did not complete")
+        after = eventually(lambda: media_running(leader, consumer.id, "shared-sink"),
+                           "consumer did not reconnect after producer relocation")
+        assert after["assignment"]["epoch"] == before["assignment"]["epoch"]
+        status, state = consumer.request("GET", state_path)
+        assert status == 200 and state["pid"] > 0 and state["pid"] != previous_pid
+        status, config = consumer.request("GET", "/api/v3/process/shared-sink/config")
+        assert status == 200 and config["input"][0]["address"] == origins[3] + "/cluster-source.m3u8"
+        assert (root / "node-3/media/cluster-source.m3u8").is_file()
+        leader.call("PUT", "/process/shared-source/command", {"command": "stop"})
+        eventually(lambda: consumer.request("GET", state_path)[0] == 404,
+                   "consumer did not stop when the producer stopped")
+        leader.call("PUT", "/process/shared-sink/command", {"command": "stop"})
+        for name in ("shared-source", "shared-sink"):
+            eventually(lambda: leader.call("GET", f"/process/{name}")["assignment"] is None,
+                       f"{name} lease was not cleared")
+            leader.call("DELETE", f"/process/{name}")
+        print("Cross-node HLS followed the discovered HTTPS reader after relocation and stopped when fenced.", flush=True)
+    except AssertionError:
+        for name in ("shared-source", "shared-sink"):
+            for resource in ("state", "report"):
+                status, payload = leader.request("GET", f"/api/v3/cluster/process/{name}/{resource}")
+                print(f"{name} {resource} ({status}): {str(payload)[-4000:]}", flush=True)
+        raise
 
 
 def verify_placement_groups(leader, fixture, link_to_worker):
@@ -630,7 +669,7 @@ def compare_go_cluster(reference, directory, leader):
                     process.wait()
 
 
-def exercise(binary, root, upgrade_from=None, go_reference=None):
+def exercise(binary, root, origins, certificate, upgrade_from=None, go_reference=None):
     ids = (1, 2, 3, 4)
     certificates(root, (*ids, 5))
     assigned_ports = ports(9)
@@ -642,7 +681,7 @@ def exercise(binary, root, upgrade_from=None, go_reference=None):
         peers = {
             str(node): {"address": f"https://127.0.0.1:{links[source, node].port}",
                    "certificate": str(root / f"{node}.pem"),
-                   "playback_origin": f"https://worker-{node}.example.test",
+                   "playback_origin": origins.get(node, f"https://worker-{node}.example.test"),
                    "node": {"name": f"node-{node}", "role": {1: "control", 4: "worker"}.get(node, "combined"),
                             "labels": {"failure_domain": "rack-b" if node == 4 else "rack-a"}}}
             for node in ids
@@ -951,7 +990,7 @@ def exercise(binary, root, upgrade_from=None, go_reference=None):
         }
         verify_placement_groups(leader_node, video_config, links[leader_node.id, 4])
         verify_gpu_reservations(leader_node)
-        verify_process_references(leader_node, cohort[2], worker.directory.parent)
+        verify_process_references(leader_node, cohort[2], worker.directory.parent, origins, certificate)
         started = time.monotonic()
         leader_node.call("POST", "/process", video_config)
         original = eventually(lambda: media_running(leader_node, 4), "learner never ran FFmpeg")
@@ -1028,7 +1067,7 @@ def exercise(binary, root, upgrade_from=None, go_reference=None):
             events.close()
 
         assert leader_node.call("GET", "/node/4/process?reference=unmatched") == []
-        assert leader_node.call("GET", "/process/video/playback")["http_origin"] == "https://worker-4.example.test"
+        assert leader_node.call("GET", "/process/video/playback")["http_origin"] == origins[4]
         report = leader_node.call("GET", "/process/video/report")
         assert isinstance(report["history"], list)
         probe = leader_node.call("GET", "/process/video/probe")
@@ -1177,6 +1216,7 @@ if __name__ == "__main__":
     modes.add_argument("--go-reference", type=Path, help="compare selected v3 contracts with a disposable pinned Go cluster")
     args = parser.parse_args()
     with tempfile.TemporaryDirectory(prefix="castvane-cluster-") as work:
-        exercise(args.binary.resolve(strict=True), Path(work),
-                 args.upgrade_from.resolve(strict=True) if args.upgrade_from else None,
-                 args.go_reference.resolve(strict=True) if args.go_reference else None)
+        with fixture_playback(Path(work)) as (origins, certificate):
+            exercise(args.binary.resolve(strict=True), Path(work), origins, certificate,
+                     args.upgrade_from.resolve(strict=True) if args.upgrade_from else None,
+                     args.go_reference.resolve(strict=True) if args.go_reference else None)

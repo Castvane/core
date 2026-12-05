@@ -6,7 +6,10 @@ use std::{
 use serde_json::Value;
 use url::{Host, Url};
 
-use super::model::{Collection, Data, Job};
+use super::{
+    Peer,
+    model::{Collection, Data, Job},
+};
 use crate::engine::ProcessReference;
 
 const MAX_DEPTH: usize = 32;
@@ -30,6 +33,55 @@ fn has_output(config: &Value, id: &str) -> bool {
 fn matches_output(config: &Value, reference: &ProcessReference<'_>) -> bool {
     config["domain"].as_str().unwrap_or_default() == reference.domain
         && has_output(config, reference.output)
+}
+
+fn discover_reader(config: &Value, output: &str, origin: &str) -> Option<String> {
+    let address = endpoints(config, "output")
+        .find(|candidate| candidate["id"].as_str() == Some(output))?["address"]
+        .as_str()?;
+    let (mount, suffix) = [
+        ("{fs:disk}/", ""),
+        ("{diskfs}/", ""),
+        ("{fs:mem}/", "memfs"),
+        ("{memfs}/", "memfs"),
+    ]
+    .into_iter()
+    .find_map(|(placeholder, mount)| address.strip_prefix(placeholder).map(|path| (mount, path)))?;
+    let domain = if mount.is_empty() {
+        config["domain"].as_str().unwrap_or_default()
+    } else {
+        ""
+    };
+    let mut path = String::new();
+    for segment in [mount, domain, suffix] {
+        if !segment.is_empty() {
+            if !path.is_empty() {
+                path.push('/');
+            }
+            path.push_str(segment);
+        }
+    }
+    if suffix.is_empty()
+        || path.contains(['{', '}', '%', '?', '#', '|'])
+        || (mount.is_empty()
+            && matches!(
+                path.split('/').next()?,
+                "api" | "ping" | "metrics" | "healthz" | "readyz" | "memfs"
+            ))
+        || crate::media::storage::validate_relative_path(&path).is_err()
+    {
+        return None;
+    }
+    let mut url = Url::parse(origin).ok()?;
+    if url.scheme() != "https" || url.path() != "/" {
+        return None;
+    }
+    url.path_segments_mut()
+        .ok()?
+        .clear()
+        .extend(path.split('/'));
+    let address = url.to_string();
+    reader_url(&address).then_some(address)
 }
 
 fn reader_url(raw: &str) -> bool {
@@ -138,6 +190,7 @@ pub(super) struct Projection {
 struct DependencyWalk<'a> {
     state: &'a Data,
     jobs: &'a BTreeMap<String, Job>,
+    peers: &'a BTreeMap<u64, Peer>,
     now: u64,
     active: BTreeSet<String>,
     projection: Projection,
@@ -169,19 +222,37 @@ impl DependencyWalk<'_> {
                 return None;
             }
             if lease.node != node {
-                let address = upstream.shared_outputs.get(reference.output)?;
-                if !reader_url(address)
-                    || (!reference.source.is_empty()
-                        && !address
-                            .split_once(':')?
-                            .0
-                            .eq_ignore_ascii_case(reference.source))
+                let explicit = upstream.shared_outputs.get(reference.output);
+                let address = match explicit {
+                    Some(address) if reader_url(address) => address.clone(),
+                    Some(_) => return None,
+                    None => discover_reader(
+                        &upstream.config,
+                        reference.output,
+                        self.peers.get(&lease.node)?.playback_origin.as_deref()?,
+                    )?,
+                };
+                if !reference.source.is_empty()
+                    && !address
+                        .split_once(':')?
+                        .0
+                        .eq_ignore_ascii_case(reference.source)
                 {
                     return None;
                 }
                 if root {
-                    self.projection.config["input"][index]["address"] =
-                        Value::String(address.clone());
+                    let input = &mut self.projection.config["input"][index];
+                    input["address"] = Value::String(address);
+                    if explicit.is_none() {
+                        let options = &mut input["options"];
+                        if options.is_null() {
+                            *options = Value::Array(Vec::new());
+                        }
+                        options.as_array_mut()?.extend([
+                            Value::String("-tls_verify".to_owned()),
+                            Value::String("1".to_owned()),
+                        ]);
+                    }
                 }
             }
             self.projection.expires_ms = self.projection.expires_ms.min(lease.expires_ms);
@@ -202,6 +273,7 @@ impl DependencyWalk<'_> {
 pub(super) fn project(
     state: &Data,
     jobs: &BTreeMap<String, Job>,
+    peers: &BTreeMap<u64, Peer>,
     id: &str,
     job: &Job,
     now: u64,
@@ -217,6 +289,7 @@ pub(super) fn project(
     let mut walk = DependencyWalk {
         state,
         jobs,
+        peers,
         now,
         active: BTreeSet::new(),
         projection,
@@ -268,7 +341,8 @@ mod tests {
                 })
                 .collect(),
         );
-        let result = project(&state, &jobs, "sink", &jobs["sink"], 4000).unwrap();
+        let peers = BTreeMap::new();
+        let result = project(&state, &jobs, &peers, "sink", &jobs["sink"], 4000).unwrap();
         assert_eq!(
             result.config["input"][0]["address"],
             "https://media.example.test/live"
@@ -278,9 +352,52 @@ mod tests {
             BTreeMap::from([("middle".to_owned(), 20), ("source".to_owned(), 10)])
         );
         assert_eq!(result.expires_ms, 8000);
-        assert!(project(&state, &jobs, "sink", &jobs["sink"], 8000).is_none());
+        assert!(project(&state, &jobs, &peers, "sink", &jobs["sink"], 8000).is_none());
         jobs.get_mut("source").unwrap().desired = false;
-        assert!(project(&state, &jobs, "sink", &jobs["sink"], 4000).is_none());
+        assert!(project(&state, &jobs, &peers, "sink", &jobs["sink"], 4000).is_none());
+    }
+
+    #[test]
+    fn discovered_readers_use_only_static_paths_on_the_worker_origin() {
+        let config =
+            |domain, address| json!({"domain":domain,"output":[{"id":"out","address":address}]});
+        let origin = "https://worker.example.test:8443";
+        assert_eq!(
+            discover_reader(
+                &config("studio", "{fs:disk}/news live/index.m3u8"),
+                "out",
+                origin
+            )
+            .as_deref(),
+            Some("https://worker.example.test:8443/studio/news%20live/index.m3u8")
+        );
+        assert_eq!(
+            discover_reader(&config("studio", "{memfs}/index.m3u8"), "out", origin).as_deref(),
+            Some("https://worker.example.test:8443/memfs/index.m3u8")
+        );
+        for path in [
+            "{fs:disk}/../index.m3u8",
+            "{fs:disk}/api/index.m3u8",
+            "{fs:disk}/%2findex.m3u8",
+            "{fs:disk}/{date}.m3u8",
+            "{fs:disk}/index.m3u8|raw.ts",
+            "/opt/output/index.m3u8",
+            "{rtmp,name=out}",
+            "{fs:archive}/index.m3u8",
+        ] {
+            assert!(
+                discover_reader(&config("", path), "out", origin).is_none(),
+                "{path}"
+            );
+        }
+        assert!(
+            discover_reader(
+                &config("", "{diskfs}/index.m3u8"),
+                "out",
+                "http://worker.example.test"
+            )
+            .is_none()
+        );
     }
 
     #[test]

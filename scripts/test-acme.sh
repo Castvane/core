@@ -46,15 +46,33 @@ if [[ -z "${PHASE4_PEBBLE:-}" || -z "${PHASE4_CHALLTESTSRV:-}" ]]; then
 fi
 
 read -r directory_port root_port http_port tls_port control_port dns_port < <(python3 - <<'PY'
+import random
 import socket
-from contextlib import ExitStack, closing
+from contextlib import ExitStack
+from pathlib import Path
+
+first, last = map(int, Path("/proc/sys/net/ipv4/ip_local_port_range").read_text().split())
+# Pebble opens outgoing sockets before Core starts and between restarts.
+# Keep fixture listeners outside the range used for automatic source ports.
+ports = [port for port in range(16384, 65536) if not first <= port <= last]
+random.SystemRandom().shuffle(ports)
+candidates = iter(ports)
 
 with ExitStack() as stack:
     result = []
     for kind in [socket.SOCK_STREAM] * 5 + [socket.SOCK_DGRAM]:
-        listener = stack.enter_context(closing(socket.socket(type=kind)))
-        listener.bind(("127.0.0.1", 0))
-        result.append(listener.getsockname()[1])
+        for port in candidates:
+            listener = socket.socket(type=kind)
+            try:
+                listener.bind(("127.0.0.1", port))
+            except OSError:
+                listener.close()
+                continue
+            stack.enter_context(listener)
+            result.append(port)
+            break
+        else:
+            raise RuntimeError("could not reserve fixture ports")
     print(*result)
 PY
 )
@@ -91,6 +109,38 @@ PY
     -dnsserver "127.0.0.1:$dns_port" -management "127.0.0.1:$control_port" \
     -http01 "" -https01 "" -doh "" -tlsalpn01 "" > "$temp/dns.log" 2>&1 &
 dns_pid=$!
+if ! python3 - "$dns_port" <<'PY'
+import socket
+import struct
+import sys
+import time
+
+transaction = 0xCA57
+query = struct.pack("!6H", transaction, 0x0100, 1, 0, 0, 0)
+query += b"\x08castvane\x04test\x00" + struct.pack("!2H", 1, 1)
+with socket.socket(type=socket.SOCK_DGRAM) as dns:
+    dns.settimeout(0.2)
+    dns.connect(("127.0.0.1", int(sys.argv[1])))
+    deadline = time.monotonic() + 10
+    while time.monotonic() < deadline:
+        try:
+            dns.send(query)
+            response = dns.recv(512)
+        except OSError:
+            time.sleep(0.1)
+            continue
+        if len(response) >= 12:
+            reply, flags, _, answers, _, _ = struct.unpack_from("!6H", response)
+            if reply == transaction and flags & 0x800F == 0x8000 and answers:
+                if response.endswith(socket.inet_aton("127.0.0.1")):
+                    sys.exit(0)
+        time.sleep(0.1)
+sys.exit("Pebble challenge DNS did not return its loopback A record")
+PY
+then
+    cat "$temp/dns.log" >&2
+    exit 1
+fi
 start_issuer() {
     PEBBLE_VA_NOSLEEP=1 PEBBLE_WFE_NONCEREJECT=0 PEBBLE_AUTHZREUSE=0 \
         "$PHASE4_PEBBLE" -config "$temp/pebble.json" -dnsserver "127.0.0.1:$dns_port" > "$temp/acme.log" 2>&1 &
@@ -126,7 +176,7 @@ check_certificate() {
         if ! kill -0 "$core_pid" 2>/dev/null; then break; fi
         sleep 0.25
     done
-    cat "$temp/core.log" "$temp/acme.log" >&2
+    cat "$temp/core.log" "$temp/acme.log" "$temp/dns.log" >&2
     return 1
 }
 serial() {
@@ -156,7 +206,7 @@ for _ in {1..200}; do
     fi
     sleep 0.25
 done
-[[ -n "$renewed" ]] || { cat "$temp/core.log" "$temp/acme.log" >&2; exit 1; }
+[[ -n "$renewed" ]] || { cat "$temp/core.log" "$temp/acme.log" "$temp/dns.log" >&2; exit 1; }
 check_certificate 50
 stop_core
 kill -TERM "$acme_pid"
@@ -191,6 +241,6 @@ file.write_text(json.dumps(config))
 PY
 start_issuer
 python3 "$(dirname "$0")/test-cluster-acme.py" "$binary" "$temp" "$http_port" "$directory_port" || {
-    cat "$temp/acme.log" >&2
+    cat "$temp/acme.log" "$temp/dns.log" >&2
     exit 1
 }

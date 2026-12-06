@@ -91,19 +91,21 @@ PY
     -dnsserver "127.0.0.1:$dns_port" -management "127.0.0.1:$control_port" \
     -http01 "" -https01 "" -doh "" -tlsalpn01 "" > "$temp/dns.log" 2>&1 &
 dns_pid=$!
-PEBBLE_VA_NOSLEEP=1 PEBBLE_WFE_NONCEREJECT=0 \
-    "$PHASE4_PEBBLE" -config "$temp/pebble.json" -dnsserver "127.0.0.1:$dns_port" > "$temp/acme.log" 2>&1 &
-acme_pid=$!
-ready=false
-for _ in {1..50}; do
-    if curl --silent --fail --max-time 1 --cacert "$temp/ca.pem" \
-        "https://127.0.0.1:$root_port/roots/0" > "$temp/issuer.pem"; then
-        ready=true
-        break
-    fi
-    sleep 0.2
-done
-[[ "$ready" == true ]] || { cat "$temp/acme.log" "$temp/dns.log" >&2; exit 1; }
+start_issuer() {
+    PEBBLE_VA_NOSLEEP=1 PEBBLE_WFE_NONCEREJECT=0 PEBBLE_AUTHZREUSE=0 \
+        "$PHASE4_PEBBLE" -config "$temp/pebble.json" -dnsserver "127.0.0.1:$dns_port" > "$temp/acme.log" 2>&1 &
+    acme_pid=$!
+    for _ in {1..50}; do
+        if curl --silent --fail --max-time 1 --cacert "$temp/ca.pem" \
+            "https://127.0.0.1:$root_port/roots/0" > "$temp/issuer.pem"; then
+            return 0
+        fi
+        sleep 0.2
+    done
+    cat "$temp/acme.log" "$temp/dns.log" >&2
+    return 1
+}
+start_issuer
 
 start_core() {
     RUST_LOG=warn CORE_BIND_ADDR="127.0.0.1:$http_port" CORE_DATABASE_PATH="$temp/node.sqlite" \
@@ -175,3 +177,20 @@ grep -q 'ACME issuance or renewal failed' "$temp/core.log" || { cat "$temp/core.
 [[ $(serial) == "$renewed" ]]
 stop_core
 printf 'ACME HTTP-01 issuance, renewal, and fallback with the issuer offline passed.\n'
+
+mv "$temp/offline-ca.pem" "$temp/ca.pem"
+python3 - "$temp/pebble.json" <<'PY'
+import json
+import pathlib
+import sys
+
+file = pathlib.Path(sys.argv[1])
+config = json.loads(file.read_text())
+config["pebble"]["profiles"]["default"]["validityPeriod"] = 120
+file.write_text(json.dumps(config))
+PY
+start_issuer
+python3 "$(dirname "$0")/test-cluster-acme.py" "$binary" "$temp" "$http_port" "$directory_port" || {
+    cat "$temp/acme.log" >&2
+    exit 1
+}

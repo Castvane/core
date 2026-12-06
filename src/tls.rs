@@ -27,10 +27,11 @@ pub struct TlsListener {
 }
 
 impl TlsListener {
-    pub async fn bind(
+    pub(crate) async fn bind(
         doc: &serde_json::Value,
         acme: Option<Acme>,
         certificates: Arc<Certificates>,
+        cluster: Option<Arc<crate::cluster::Cluster>>,
     ) -> Result<Option<Self>, StartupError> {
         if doc["enable"].as_bool() != Some(true) {
             return Ok(None);
@@ -40,7 +41,7 @@ impl TlsListener {
         let tcp = TcpListener::bind(address).await?;
         let child = stop.clone().drop_guard();
         if let Some(acme) = acme {
-            certificates.automatic(acme, stop.clone()).await?;
+            certificates.automatic(acme, cluster, stop.clone()).await?;
         } else {
             let cert = doc["cert_file"]
                 .as_str()

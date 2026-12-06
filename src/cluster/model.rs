@@ -229,6 +229,7 @@ pub struct Assignment {
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub enum Action {
     EnableZoneRouting,
+    PublicTls(super::public_tls::Command),
     ConfigureReferences {
         key: String,
         value: Value,
@@ -358,6 +359,10 @@ pub struct Data {
     pub process_references_used: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub zone_routing: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub public_tls_used: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub public_tls: Option<super::public_tls::Record>,
 }
 
 impl Data {
@@ -511,6 +516,9 @@ impl Data {
         if matches!(command.action, Action::ConfigureReferences { .. }) {
             self.process_references_used = true;
         }
+        if matches!(command.action, Action::PublicTls(_)) {
+            self.public_tls_used = true;
+        }
         // Older members discard GPU session fields when replaying a process write.
         if let Action::Put {
             collection: Collection::Process,
@@ -537,6 +545,9 @@ impl Data {
 
     fn mutate(&mut self, revision: u64, action: &Action) -> Applied {
         match action {
+            Action::PublicTls(command) => {
+                return super::public_tls::apply(&mut self.public_tls, revision, command);
+            }
             Action::EnableZoneRouting => {
                 self.zone_routing = true;
             }

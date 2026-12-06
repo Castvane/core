@@ -383,19 +383,22 @@ impl App {
             return Err("authentication is required for the external HTTPS listener".into());
         }
         let acme = crate::certificates::Acme::parse(&doc, &self.environment.db)?;
-        if self.cluster.is_some() && acme.is_some() {
-            return Err(
-                "cluster mode requires externally coordinated public TLS certificates".into(),
-            );
-        }
-        if let Some(acme) = &acme {
+        if self.cluster.is_none()
+            && let Some(acme) = &acme
+        {
             let root = doc["storage"]["disk"]["dir"]
                 .as_str()
                 .ok_or("invalid storage directory")?;
             acme.check_storage(&tokio::fs::canonicalize(root).await?)
                 .await?;
         }
-        crate::tls::TlsListener::bind(&doc["tls"], acme, self.certificates.clone()).await
+        crate::tls::TlsListener::bind(
+            &doc["tls"],
+            acme,
+            self.certificates.clone(),
+            self.cluster.clone(),
+        )
+        .await
     }
 
     pub fn stop_media_delivery(&self) {

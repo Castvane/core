@@ -189,6 +189,10 @@ impl From<Failure> for ApiError {
                 StatusCode::CONFLICT,
                 "all cluster members must be reachable and support automatic zone routing",
             ),
+            Failure::PublicTlsUpgrade => Self::Http(
+                StatusCode::CONFLICT,
+                "all cluster members must support coordinated public TLS",
+            ),
             Failure::InvalidReferences => {
                 Self::bad_request("invalid process reference graph or shared output")
             }

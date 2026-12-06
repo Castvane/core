@@ -58,6 +58,8 @@ The cancellation scenario verifies that the source renews its lease with the sam
 
 The local rolling-upgrade rehearsal from `64a4aff` retained durable writes and pre-upgrade snapshots. The same run exercised overlapping mTLS roots and pins, credential rollback, rejection of a retired peer certificate, and a local transport reload during loss of quorum. The pressure-policy fixtures cover memory and GPU thresholds, missing telemetry, and tighter cgroup memory limits. Physical GPU placement acceptance remains open.
 
+The standalone and three-node ACME fixtures passed with Pebble. The cluster served HTTP-01 through a reverse proxy forwarding to a follower. A successor reused the encrypted account and renewed after the original leader stopped. The returned member loaded the renewal, and a restart without quorum served its last committed certificate. Unit tests cover rejection of stale issuance writes and ciphertext from a different profile or purpose. [Clustered HTTPS configuration](CLUSTER.md#coordinate-public-https-certificates)
+
 One Linux AMD64 debug run measured 72 durable writes plus CAS and locks in 0.78 seconds, learner enrollment in 19 ms, remote deployment in 2.20 seconds, relocation in 11.82 seconds and recovery after worker loss in 11.18 seconds. The fixture uses eight-second leases and loopback networking. These are measurements for a small isolated cluster. A subsequent partition fixture accepted a write from the majority after 4.02 seconds and rejected a write from the isolated leader.
 
 RustSec reported no vulnerabilities and the existing unmaintained chrono and humantime advisories. OpenRaft 0.10.1 and its compatibility adapter are MIT OR Apache-2.0. A rolling upgrade from the prior 0.9.26-based Castvane build passed in the four-node fixture without resetting SQLite or changing the internal v1 RPC contract.
@@ -66,7 +68,6 @@ First-party UI acceptance remains open for the Castvane UI. With a disposable cl
 
 ## Open Phase 5 work
 
-- Distributed certificate issuance and renewal leadership. Cluster mode uses externally coordinated public TLS certificates and declines built-in automatic ACME.
 - Legacy binary snapshot download and remaining response-shape differences. Use the supported member backup commands for private restoration data. The Go /v1/* wire protocol and mixed Go/Rust Raft membership are outside scope.
 - Hardened backup and disaster recovery, upgrade compatibility, additional packet loss and latency tests, larger topology and hardware validation, and checked Docker Compose deployment examples.
 

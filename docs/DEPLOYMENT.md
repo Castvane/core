@@ -41,6 +41,8 @@ Use a firewall or dedicated network to isolate admin, metrics, cluster RPC and m
 
 When the reverse proxy owns the public certificate and ACME renewal, configure its upstream as the Core HTTP listener. Keep that listener on loopback when the proxy runs on the same host. For a proxy from another host or container, use a private address and restrict access to the proxy network. Configure TLS and challenge routing at the proxy.
 
+When Core owns clustered ACME, forward HTTP-01 requests to a configured Core member's HTTP listener, including before HTTPS readiness. The public TLS encryption key belongs in the secret store alongside the cluster identity inventory. [Clustered ACME setup and recovery](CLUSTER.md#coordinate-public-https-certificates)
+
 ```sh
 CORE_BIND_ADDR=127.0.0.1:8080
 CORE_TLS_ENABLE=false

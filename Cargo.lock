@@ -2554,6 +2554,7 @@ dependencies = [
  "async-graphql",
  "async-stream",
  "async-trait",
+ "aws-lc-rs",
  "axum",
  "base64 0.23.1",
  "bytes",

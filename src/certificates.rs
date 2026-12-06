@@ -1,9 +1,11 @@
+mod clustered;
+
 use std::{
     collections::BTreeMap,
     fmt,
     path::{Path, PathBuf},
     sync::{
-        Arc, Mutex, RwLock,
+        Arc, Mutex, OnceLock, RwLock,
         atomic::{AtomicI64, Ordering},
     },
     time::Duration,
@@ -31,6 +33,7 @@ pub struct Certificates {
     key: RwLock<Option<Arc<CertifiedKey>>>,
     expiry: AtomicI64,
     challenges: Mutex<BTreeMap<String, String>>,
+    cluster: OnceLock<Arc<clustered::Issuer>>,
 }
 
 impl fmt::Debug for Certificates {
@@ -48,6 +51,7 @@ impl Certificates {
             key: RwLock::new(None),
             expiry: AtomicI64::new(0),
             challenges: Mutex::new(BTreeMap::new()),
+            cluster: OnceLock::new(),
         })
     }
 
@@ -60,9 +64,12 @@ impl Certificates {
         (value > 0).then_some(value)
     }
 
-    pub fn challenge(&self, token: &str) -> Option<String> {
-        if token.len() > 128 {
+    pub async fn challenge(&self, token: &str) -> Option<String> {
+        if !crate::cluster::public_tls::valid_token(token) {
             return None;
+        }
+        if let Some(cluster) = self.cluster.get() {
+            return cluster.challenge(token).await;
         }
         self.challenges.lock().ok()?.get(token).cloned()
     }
@@ -137,11 +144,15 @@ impl Certificates {
         Ok(())
     }
 
-    pub async fn automatic(
+    pub(crate) async fn automatic(
         self: &Arc<Self>,
         options: Acme,
+        cluster: Option<Arc<crate::cluster::Cluster>>,
         stop: CancellationToken,
     ) -> Result<(), StartupError> {
+        if let Some(cluster) = cluster {
+            return self.clustered(options, cluster, stop).await;
+        }
         options.prepare().await?;
         let path = options.folder.join("certificate.json");
         if let Ok(data) = read(&path, true).await {
@@ -161,7 +172,7 @@ impl Certificates {
                 if renew {
                     let renewal = tokio::select! {
                         _ = stop.cancelled() => break,
-                        result = tokio::time::timeout(Duration::from_secs(160), options.issue(&resolver, &path)) => result,
+                        result = tokio::time::timeout(Duration::from_secs(160), options.issue(&resolver, Target::Local(&path))) => result,
                     };
                     if let Ok(mut challenges) = resolver.challenges.lock() {
                         challenges.clear();
@@ -180,6 +191,11 @@ impl Certificates {
         });
         Ok(())
     }
+}
+
+enum Target<'a> {
+    Local(&'a Path),
+    Cluster(&'a clustered::Attempt<'a>),
 }
 
 impl ResolvesServerCert for Certificates {
@@ -296,7 +312,7 @@ impl Acme {
         Ok(())
     }
 
-    async fn account(&self) -> Result<Account, StartupError> {
+    async fn account(&self, target: &Target<'_>) -> Result<Account, StartupError> {
         let builder = if let Some(ca) = &self.ca {
             Account::builder_with_root(ca)?
         } else {
@@ -311,19 +327,28 @@ impl Acme {
             } else {
                 "custom.json"
             });
-        match read(&path, true).await {
-            Ok(data) => {
-                let data = Zeroizing::new(data);
-                let saved: SavedAccount = serde_json::from_slice(&data)?;
-                if self.directory == saved.directory {
-                    return Ok(builder.from_credentials(saved.credentials).await?);
+        let data = match target {
+            Target::Cluster(attempt) => attempt.account().await?,
+            Target::Local(_) => match read(&path, true).await {
+                Ok(data) => Some(Zeroizing::new(data)),
+                Err(error)
+                    if error
+                        .downcast_ref::<std::io::Error>()
+                        .is_some_and(|error| error.kind() == std::io::ErrorKind::NotFound) =>
+                {
+                    None
                 }
+                Err(error) => return Err(error),
+            },
+        };
+        if let Some(data) = data {
+            let saved: SavedAccount = serde_json::from_slice(&data)?;
+            if self.directory == saved.directory {
+                return Ok(builder.from_credentials(saved.credentials).await?);
             }
-            Err(error)
-                if error
-                    .downcast_ref::<std::io::Error>()
-                    .is_some_and(|error| error.kind() == std::io::ErrorKind::NotFound) => {}
-            Err(error) => return Err(error),
+            if matches!(target, Target::Cluster(_)) {
+                return Err("cluster ACME directory does not match the saved account".into());
+            }
         }
         let (account, credentials) = builder
             .create(
@@ -340,12 +365,15 @@ impl Acme {
             directory: self.directory.clone(),
             credentials,
         })?);
-        write_private(&path, &data).await?;
+        match target {
+            Target::Local(_) => write_private(&path, &data).await?,
+            Target::Cluster(attempt) => attempt.save_account(&data).await?,
+        }
         Ok(account)
     }
 
-    async fn issue(&self, resolver: &Certificates, path: &Path) -> Result<(), StartupError> {
-        let account = self.account().await?;
+    async fn issue(&self, resolver: &Certificates, target: Target<'_>) -> Result<(), StartupError> {
+        let account = self.account(&target).await?;
         let identifiers: Vec<_> = self.names.iter().cloned().map(Identifier::Dns).collect();
         let mut order = account.new_order(&NewOrder::new(&identifiers)).await?;
         let mut authorizations = order.authorizations();
@@ -360,11 +388,20 @@ impl Acme {
                 .challenge(ChallengeType::Http01)
                 .ok_or("ACME HTTP-01 challenge unavailable")?;
             let key_auth = challenge.key_authorization();
-            resolver
-                .challenges
-                .lock()
-                .map_err(|_| "ACME challenge storage unavailable")?
-                .insert(challenge.token.clone(), key_auth.as_str().to_owned());
+            match &target {
+                Target::Local(_) => {
+                    resolver
+                        .challenges
+                        .lock()
+                        .map_err(|_| "ACME challenge storage unavailable")?
+                        .insert(challenge.token.clone(), key_auth.as_str().to_owned());
+                }
+                Target::Cluster(attempt) => {
+                    attempt
+                        .advertise(&challenge.token, key_auth.as_str())
+                        .await?
+                }
+            }
             challenge.set_ready().await?;
         }
         let retry = RetryPolicy::default().timeout(Duration::from_secs(60));
@@ -380,9 +417,33 @@ impl Acme {
             key: key.to_string(),
         })?);
         let validated = resolver.validate(chain.as_bytes(), key.as_bytes())?;
-        write_private(path, &data).await?;
+        issued_lifetime(&validated.0, &self.names)?;
+        match target {
+            Target::Local(path) => write_private(path, &data).await?,
+            Target::Cluster(attempt) => attempt.complete(&data).await?,
+        }
         resolver.install(validated)
     }
+}
+
+fn issued_lifetime(key: &CertifiedKey, names: &[String]) -> Result<i64, StartupError> {
+    let leaf = key.cert.first().ok_or("ACME leaf certificate is missing")?;
+    let (_, leaf) = x509_parser::parse_x509_certificate(leaf.as_ref())
+        .map_err(|_| "invalid ACME leaf certificate")?;
+    let identifiers = leaf
+        .subject_alternative_name()
+        .map_err(|_| "invalid ACME subject alternative names")?
+        .ok_or("ACME certificate did not include requested hostnames")?;
+    if !names.iter().all(|name| identifiers.value.general_names.iter().any(|entry| {
+        matches!(entry, x509_parser::extensions::GeneralName::DNSName(dns) if dns.eq_ignore_ascii_case(name))
+    })) {
+        return Err("ACME certificate did not include requested hostnames".into());
+    }
+    let validity = leaf.validity();
+    Ok(validity
+        .not_after
+        .timestamp()
+        .saturating_sub(validity.not_before.timestamp()))
 }
 
 #[derive(Serialize, Deserialize)]

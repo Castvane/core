@@ -168,7 +168,7 @@ class Link:
 
 
 class Node:
-    def __init__(self, binary, root, node, api, options, transports):
+    def __init__(self, binary, root, node, api, options, transports, environment=None):
         self.id, self.api, self.binary = node, api, binary
         self.directory = root / f"node-{node}"
         self.directory.mkdir()
@@ -177,6 +177,7 @@ class Node:
         self.process = None
         self.token = None
         self.transports = transports
+        self.environment = environment or {}
 
     def start(self):
         environment = {
@@ -210,7 +211,8 @@ class Node:
                     environment[f"{service}_ADDRESS"] = address
                     environment[f"{service}_TOKEN"] = TRANSPORT_TOKENS[protocol]
         with (self.directory / "output.log").open("ab") as log:
-            self.process = subprocess.Popen([self.binary], cwd=self.directory, env=environment,
+            self.process = subprocess.Popen([self.binary], cwd=self.directory,
+                                            env={**environment, **self.environment},
                                             stdout=log, stderr=log)
         def online():
             if self.process.poll() is not None:

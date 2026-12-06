@@ -71,13 +71,16 @@ pub(crate) async fn record(
     Ok(())
 }
 
-async fn acme_challenge(
-    State(app): State<Arc<App>>,
-    Path(token): Path<String>,
-) -> Result<String, ApiError> {
-    app.certificates
-        .challenge(&token)
-        .ok_or_else(ApiError::not_found)
+async fn acme_challenge(State(app): State<Arc<App>>, Path(token): Path<String>) -> Response {
+    let mut response = match app.certificates.challenge(&token).await {
+        Some(body) => body.into_response(),
+        None => ApiError::not_found().into_response(),
+    };
+    response.headers_mut().insert(
+        axum::http::header::CACHE_CONTROL,
+        axum::http::HeaderValue::from_static("no-store"),
+    );
+    response
 }
 
 async fn health(State(app): State<Arc<App>>) -> impl IntoResponse {

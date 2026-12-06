@@ -3,6 +3,7 @@ pub(crate) mod files;
 pub mod model;
 mod network;
 mod playback;
+pub(crate) mod public_tls;
 mod references;
 mod storage;
 pub(crate) mod work;
@@ -60,6 +61,7 @@ pub struct Settings {
     pub rebalance: Option<Rebalance>,
     #[serde(default)]
     pub gpu_sessions: BTreeMap<String, CodecSessions>,
+    public_tls_key: Option<PathBuf>,
     #[serde(default)]
     playback_routes: BTreeMap<String, playback::Route>,
 }
@@ -137,6 +139,7 @@ pub struct Cluster {
     lease_ms: u64,
     rebalance: Option<Rebalance>,
     gpu_sessions: BTreeMap<String, CodecSessions>,
+    pub(crate) public_tls_key: Option<PathBuf>,
 }
 
 async fn bounded_file(path: &Path) -> Result<Vec<u8>, StartupError> {
@@ -248,6 +251,19 @@ impl Settings {
 }
 
 impl Cluster {
+    pub(crate) async fn public_tls_key_path(&self) -> Result<&Path, StartupError> {
+        let path = self
+            .public_tls_key
+            .as_deref()
+            .ok_or("cluster ACME requires public_tls_key in the cluster configuration")?;
+        if tokio::fs::canonicalize(path)
+            .await?
+            .starts_with(&self.media_root)
+        {
+            return Err("public TLS encryption key must be outside public media".into());
+        }
+        Ok(path)
+    }
     pub async fn start(
         settings: Settings,
         settings_file: PathBuf,
@@ -396,6 +412,7 @@ impl Cluster {
             lease_ms: settings.lease_ms,
             rebalance: settings.rebalance,
             gpu_sessions: settings.gpu_sessions,
+            public_tls_key: settings.public_tls_key,
         }))
     }
 
@@ -763,6 +780,10 @@ impl Cluster {
             self.require_placement_feature(members, PlacementFeature::ZoneRouting)
                 .await?;
         }
+        if state.public_tls_used {
+            self.require_placement_feature(members, PlacementFeature::PublicTls)
+                .await?;
+        }
         Ok(())
     }
 
@@ -786,6 +807,7 @@ impl Cluster {
                     PlacementFeature::GpuSessions => Failure::GpuSessionsUpgrade,
                     PlacementFeature::ProcessReferences => Failure::ProcessReferencesUpgrade,
                     PlacementFeature::ZoneRouting => Failure::ZoneRoutingUpgrade,
+                    PlacementFeature::PublicTls => Failure::PublicTlsUpgrade,
                 });
             }
         }
@@ -1028,6 +1050,7 @@ pub enum Failure {
     GpuSessionsUpgrade,
     ProcessReferencesUpgrade,
     ZoneRoutingUpgrade,
+    PublicTlsUpgrade,
     InvalidReferences,
     Full,
     Unavailable,

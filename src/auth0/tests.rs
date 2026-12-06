@@ -146,6 +146,7 @@ async fn auth0_exchange_and_revocation_through_https_jwks() {
         &json!({"enable":true,"address":"127.0.0.1:0","cert_file":cert,"key_file":tls_key}),
         None,
         Certificates::new(),
+        None,
     )
     .await
     .unwrap()

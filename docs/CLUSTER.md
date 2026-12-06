@@ -161,6 +161,38 @@ Use the writable administration API of each receiving node. `PUT /api/v3/cluster
 
 The route reloads internal TLS only. Public HTTPS and ACME have separate configuration and listeners.
 
+### Coordinate public HTTPS certificates
+
+Clustered ACME supports one public certificate profile per cluster with up to ten DNS names. Upgrade every admitted member before enabling it. Share the same hostname list, ACME directory and encryption key among the nodes that will serve the certificate or answer challenges. Nodes using separate manual certificates can still participate in quorum.
+
+Generate a 256-bit key once. Install a protected copy on each participating node outside its media roots and include its path in that node's cluster JSON.
+
+```bash
+umask 077
+openssl rand -hex 32 > /etc/castvane/cluster/public-tls.key
+```
+
+```json
+{"public_tls_key": "/etc/castvane/cluster/public-tls.key"}
+```
+
+```bash
+export CORE_HOST_NAME=media.example.test
+export CORE_TLS_ENABLE=true CORE_TLS_AUTO=true CORE_TLS_ADDRESS=:8443
+export CORE_TLS_ACME_AGREE=true CORE_TLS_EMAIL=operator@example.test
+export CORE_TLS_STAGING=true
+```
+
+Use staging in a disposable cluster. Select the production ACME directory before enabling this profile on a production cluster. Port 80 must reach a configured member's Core HTTP listener for `/.well-known/acme-challenge/`. A reverse proxy can forward that prefix to a follower. Preserve the request path and disable caching, redirects, and authentication for that prefix. Ensure the proxy can reach the challenge route before HTTPS becomes ready. Route the rest of the public traffic normally.
+
+The leader acquires a committed issuance lease. Followers answer challenges using a quorum-backed read, and members install the same committed certificate. Raft stores the account credentials and certificate bundle as authenticated AES-256-GCM ciphertext. Private keys remain out of administrative API responses. Keep the encryption key separately from the SQLite backups so a restored cluster can decrypt its certificate and account.
+
+A successor keeps serving a still-valid certificate and acquires a new issuance lease after the previous lease ends. Renewal failures leave the last committed certificate available until it expires. A valid certificate is required for HTTPS readiness. Keep cluster clocks synchronized. Clustered ACME renews within the configured window, capped at half the issued certificate lifetime. It applies to the Core HTTPS listener. RTMPS certificates use the existing PEM configuration.
+
+The public profile binds the ACME directory, names and encryption key. Once committed, changes to that profile are unsupported in place. Use an externally managed certificate for a profile change or provision a new cluster profile. For externally managed certificates, leave automatic TLS disabled and configure Core with manual PEM files or terminate HTTPS at the reverse proxy. Those deployments do not need a cluster encryption key.
+
+Once an issuance command enters the Raft log, new members must support clustered ACME. To roll back across that format change, restore matching backups from before activation into an isolated cluster. Run `bash scripts/test-acme.sh target/release/restreamer-core` for direct HTTP-01 and the three-node reverse-proxy and renewal rehearsal with Pebble.
+
 Use `PUT /api/v3/cluster/node/{id}/fs` to copy or move between mounts on that member. For example, send `{"operation":"copy","source":"disk:/video.ts","target":"mem:/video.ts"}` to the leader. The worker streams the data between its storage backends and applies the optional `bandwidth_limit_kbit` and the 10-second RPC deadline. A move writes the target, then checks the source version before deleting it. Core serializes that check and deletion with its disk and memory writes. External disk writers and S3 operations can still race source deletion. A conflict or timeout can leave both paths present. Inspect both paths before retrying.
 
 ### Preview process relocation

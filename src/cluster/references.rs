@@ -162,9 +162,6 @@ impl TransportReader {
                 address.push_str(&format!("?token={{secret:urlencoded:{name}}}"));
             }
         }
-        if let Some(name) = &self.passphrase_secret {
-            address.push_str(&format!("&passphrase={{secret:urlencoded:{name}}}"));
-        }
         (address.len() <= 2048).then_some(address)
     }
 }
@@ -177,7 +174,11 @@ fn static_channel(path: &str) -> bool {
         && crate::media::storage::validate_relative_path(path).is_ok()
 }
 
-fn transport_reader(config: &Value, output: &str, peer: &Peer) -> Option<String> {
+fn transport_reader<'a>(
+    config: &Value,
+    output: &str,
+    peer: &'a Peer,
+) -> Option<(String, Option<&'a str>)> {
     let (placeholder, suffix) = output_address(config, output)?
         .strip_prefix('{')?
         .split_once('}')?;
@@ -222,7 +223,10 @@ fn transport_reader(config: &Value, output: &str, peer: &Peer) -> Option<String>
     {
         return None;
     }
-    reader.address(&channel, protocol)
+    Some((
+        reader.address(&channel, protocol)?,
+        reader.passphrase_secret.as_deref(),
+    ))
 }
 
 fn reader_url(raw: &str) -> bool {
@@ -365,8 +369,8 @@ impl DependencyWalk<'_> {
             }
             if lease.node != node {
                 let explicit = upstream.shared_outputs.get(reference.output);
-                let address = match explicit {
-                    Some(address) if reader_url(address) => address.clone(),
+                let (address, passphrase) = match explicit {
+                    Some(address) if reader_url(address) => (address.clone(), None),
                     Some(_) => return None,
                     None => {
                         let peer = self.peers.get(&lease.node)?;
@@ -375,6 +379,7 @@ impl DependencyWalk<'_> {
                             .and_then(|origin| {
                                 discover_http(&upstream.config, reference.output, origin)
                             })
+                            .map(|address| (address, None))
                             .or_else(|| {
                                 transport_reader(&upstream.config, reference.output, peer)
                             })?
@@ -390,17 +395,24 @@ impl DependencyWalk<'_> {
                 }
                 if root {
                     let input = &mut self.projection.config["input"][index];
-                    if explicit.is_none()
+                    let reader_option = if let Some(name) = passphrase {
+                        // FFmpeg 6 forwards percent escapes in the URL passphrase verbatim.
+                        Some(("-passphrase", format!("{{secret:{name}}}")))
+                    } else if explicit.is_none()
                         && (address.starts_with("https://") || address.starts_with("rtmps://"))
                     {
+                        Some(("-tls_verify", "1".to_owned()))
+                    } else {
+                        None
+                    };
+                    if let Some((flag, value)) = reader_option {
                         let options = &mut input["options"];
                         if options.is_null() {
                             *options = Value::Array(Vec::new());
                         }
-                        options.as_array_mut()?.extend([
-                            Value::String("-tls_verify".to_owned()),
-                            Value::String("1".to_owned()),
-                        ]);
+                        options
+                            .as_array_mut()?
+                            .extend([Value::String(flag.to_owned()), Value::String(value)]);
                     }
                     input["address"] = Value::String(address);
                 }
@@ -588,16 +600,18 @@ mod tests {
         assert!(peer.rtmp_reader.as_ref().unwrap().valid("rtmp"));
         assert!(peer.srt_reader.as_ref().unwrap().valid("srt"));
         assert_eq!(
-            transport_reader(&config("{rtmp,name=news}/main"), "out", &peer).as_deref(),
-            Some(
-                "rtmps://worker.example.test:1936/live/studio/news/main?token={secret:urlencoded:WORKER_TOKEN}"
-            )
+            transport_reader(&config("{rtmp,name=news}/main"), "out", &peer),
+            Some((
+                "rtmps://worker.example.test:1936/live/studio/news/main?token={secret:urlencoded:WORKER_TOKEN}".into(),
+                None
+            ))
         );
         assert_eq!(
-            transport_reader(&config("{srt}"), "out", &peer).as_deref(),
-            Some(
-                "srt://worker.example.test:8890?mode=caller&streamid=read:studio/out:core:{secret:base64url:WORKER_TOKEN}&passphrase={secret:urlencoded:WORKER_PASSPHRASE}"
-            )
+            transport_reader(&config("{srt}"), "out", &peer),
+            Some((
+                "srt://worker.example.test:8890?mode=caller&streamid=read:studio/out:core:{secret:base64url:WORKER_TOKEN}".into(),
+                Some("WORKER_PASSPHRASE")
+            ))
         );
         for address in [
             "{srt,name=../out}",

@@ -858,7 +858,8 @@ impl Expansion<'_> {
                         "TLS verification is required by access policy",
                     ));
                 }
-                if value.starts_with('-')
+                if previous != "passphrase"
+                    && value.starts_with('-')
                     && value != "-"
                     && value.parse::<f64>().is_err()
                     && !value[1..].split(':').next().is_some_and(|part| {
@@ -1001,6 +1002,7 @@ fn policy_option(flag: &str) -> bool {
             | "maxrate"
             | "bufsize"
             | "tls_verify"
+            | "passphrase"
     )
 }
 
@@ -1169,6 +1171,10 @@ mod tests {
         overrides
             .values
             .insert("CORE_PROCESS_SECRET_RESERVED".into(), "sign+&:".into());
+        overrides.values.insert(
+            "CORE_PROCESS_SECRET_PASSPHRASE".into(),
+            "-fixture+passphrase".into(),
+        );
         let options =
             Options::from_document(&crate::config::defaults().unwrap(), &overrides).unwrap();
         let config = Config {
@@ -1183,6 +1189,8 @@ mod tests {
                 options: vec![
                     "-headers".into(),
                     "Authorization: Bearer fixture-header-secret".into(),
+                    "-passphrase".into(),
+                    "{secret:PASSPHRASE}".into(),
                 ],
                 ..Default::default()
             }],
@@ -1214,10 +1222,16 @@ mod tests {
             "[redacted] [redacted] [redacted]"
         );
         assert!(
-            command.display.iter().all(
-                |arg| !arg.contains("fixture-secret") && !arg.contains("fixture-header-secret")
-            )
+            command
+                .args
+                .windows(2)
+                .any(|args| args == ["-passphrase", "-fixture+passphrase"])
         );
+        assert!(command.display.iter().all(|arg| {
+            !arg.contains("fixture-secret")
+                && !arg.contains("fixture-header-secret")
+                && !arg.contains("-fixture+passphrase")
+        }));
         assert!(
             !command
                 .redactor

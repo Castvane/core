@@ -259,13 +259,23 @@ fn progress_stream(
     stream: &engine::StreamProgress,
     format: &engine::StreamFormat,
 ) -> Value {
+    let tee: Vec<_> = format.tee.iter().enumerate().map(|(index, destination)| {
+        let progress = stream.tee.get(index);
+        json!({
+            "id":destination.id,"address":"[redacted]","format":destination.format,
+            "fifo_enabled":destination.fifo_enabled,
+            "state":progress.map_or("", |item| item.state.as_str()),
+            "fifo_state":progress.map_or("", |item| item.fifo_state.as_str()),
+            "fifo_recovery_attempts_total":progress.map_or(0, |item| item.fifo_recovery_attempts_total)
+        })
+    }).collect();
     let mut value = json!({
         "id":id,"address":address,"index":index,"stream":stream.stream,
         "format":format.format,"type":format.kind,"codec":format.codec,"coder":format.coder,
         "profile":format.profile,"level":format.level,"frame":stream.frame,"keyframe":stream.keyframe,
         "framerate":stream.framerate,"fps":stream.framerate.avg,"packet":stream.packet,
         "pps":0,"size_kb":stream.size_bytes / 1024,"bitrate_kbit":format.bitrate_kbps,
-        "extradata_size_bytes":stream.extradata_size_bytes,"iomap":[],"avstream":null,"tee":[]
+        "extradata_size_bytes":stream.extradata_size_bytes,"iomap":[],"avstream":null,"tee":tee
     });
     if format.kind == "video" {
         value["pix_fmt"] = json!(format.pix_fmt);
@@ -280,9 +290,45 @@ fn progress_stream(
     value
 }
 
+fn progress_mapping(progress: &Progress) -> Value {
+    if progress.mapping.is_empty() {
+        return json!({"graphs":[],"mapping":[]});
+    }
+    let positions = |labels: &[(String, String)], streams: &[engine::StreamProgress]| {
+        let mut positions = BTreeMap::new();
+        let mut offset = 0;
+        for index in 0..labels.len() {
+            let start = offset;
+            for stream in streams.iter().filter(|stream| stream.index == index) {
+                positions.entry((index, stream.stream)).or_insert(offset);
+                offset += 1;
+            }
+            if offset == start {
+                positions.insert((index, 0), offset);
+                offset += 1;
+            }
+        }
+        positions
+    };
+    let input = positions(&progress.input_labels, &progress.inputs);
+    let output = positions(&progress.output_labels, &progress.outputs);
+    let mapping: Vec<_> = progress.mapping.mapping.iter().enumerate().map(|(index, route)| {
+        let source = route.input.as_ref().and_then(|stream| input.get(&(stream.index, stream.stream)));
+        let destination = route.output.as_ref().and_then(|stream| output.get(&(stream.index, stream.stream)));
+        let id = route.graph.as_ref().filter(|port| !port.id.is_empty())
+            .map_or_else(|| format!("mapping_{index}"), |port| port.id.clone());
+        json!({
+            "input":source.copied().unwrap_or(-1), "output":destination.copied().unwrap_or(-1),
+            "index":route.graph.as_ref().map_or_else(|| json!(-1), |port| json!(port.index)),
+            "id":id, "name":route.graph.as_ref().map_or("", |port| port.name.as_str()), "copy":route.copy
+        })
+    }).collect();
+    json!({"graphs":progress.mapping.graphs,"mapping":mapping})
+}
+
 fn progress(progress: &Progress) -> Value {
     json!({
-        "started":progress.started, "inputs":progress_io(&progress.input_labels,&progress.inputs,&progress.input_formats,progress_stream),"outputs":progress_io(&progress.output_labels,&progress.outputs,&progress.output_formats,progress_stream),"mapping":{"graphs":[],"mapping":[]},
+        "started":progress.started, "inputs":progress_io(&progress.input_labels,&progress.inputs,&progress.input_formats,progress_stream),"outputs":progress_io(&progress.output_labels,&progress.outputs,&progress.output_formats,progress_stream),"mapping":progress_mapping(progress),
         "frame":progress.frame,"packet":progress.packet,"fps":progress.fps,"q":progress.quality,
         "size_kb":progress.bytes / 1024,"time":progress.seconds,"bitrate_kbit":progress.bitrate,
         "speed":progress.speed,"drop":progress.drop,"dup":progress.dup
@@ -554,3 +600,4 @@ pub fn is_current(runtime: &Runtime) -> bool {
         Execution::Running | Execution::Starting | Execution::Finishing
     )
 }
+use std::collections::BTreeMap;

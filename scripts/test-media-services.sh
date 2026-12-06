@@ -17,7 +17,11 @@ esac
 
 test_dir=$(mktemp -d)
 weed_pid=
+ffmpeg_container=
 cleanup() {
+    if [[ -n "$ffmpeg_container" ]]; then
+        docker rm "$ffmpeg_container" >/dev/null || true
+    fi
     if [[ -n "$weed_pid" ]]; then
         kill -KILL "$weed_pid" 2>/dev/null || true
         wait "$weed_pid" 2>/dev/null || true
@@ -92,6 +96,36 @@ if [[ -z "${CASTVANE_TEST_FFMPEG:-}" || -z "${CASTVANE_TEST_FFPROBE:-}" ]]; then
     test_args+=(--skip castvane_ffmpeg_playout_switches_sources_without_restarting)
 fi
 cargo test --locked --test media -- "${test_args[@]}"
+if [[ "${CASTVANE_TEST_PUBLISHED_FFMPEG:-0}" == 1 ]]; then
+    case "$arch" in
+        amd64)
+            ffmpeg_digest=f5f37c4a0277611cde70d9f786a5597480534325b00cb8d849a8ee12408e6936
+            loader=ld-musl-x86_64.so.1
+            ;;
+        arm64)
+            ffmpeg_digest=de982991923467e066b0f23a401d819c152cd42ecb9824c88761c2c610be3248
+            loader=ld-musl-aarch64.so.1
+            ;;
+    esac
+    image="ghcr.io/castvane/ffmpeg@sha256:$ffmpeg_digest"
+    ffmpeg_container=$(docker create --entrypoint /usr/bin/ffmpeg "$image" -version)
+    runtime="$test_dir/published-ffmpeg"
+    mkdir -p "$runtime/bin" "$runtime/lib" "$runtime/usr/lib"
+    docker cp "$ffmpeg_container:/usr/bin/ffmpeg" "$runtime/ffmpeg-native"
+    docker cp "$ffmpeg_container:/lib/." "$runtime/lib"
+    docker cp "$ffmpeg_container:/usr/lib/." "$runtime/usr/lib"
+    cat > "$runtime/bin/ffmpeg" <<WRAPPER
+#!/bin/bash
+exec "$runtime/lib/$loader" --library-path "$runtime/usr/lib:$runtime/lib" "$runtime/ffmpeg-native" "\$@"
+WRAPPER
+    chmod 700 "$runtime/bin/ffmpeg"
+    printf 'Testing published FFmpeg on %s using %s\n' "$arch" "$image"
+    "$runtime/bin/ffmpeg" -version
+    PATH="$runtime/bin:$PATH" PHASE3_SRT_FFMPEG_BINARY="$runtime/bin/ffmpeg" \
+        cargo test --locked --test media encrypted_srt_ingest_playback_disconnect -- --ignored --nocapture
+    PHASE2_PATCHED_FFMPEG_BINARY="$runtime/bin/ffmpeg" \
+        cargo test --locked --test process_engine patched_ffmpeg_progress_updates_state_without_logging_wire_records
+fi
 if [[ $# -gt 0 ]]; then
     python3 scripts/test-cluster.py "$1"
 fi

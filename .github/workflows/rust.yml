@@ -35,6 +35,8 @@ jobs:
         run: bash scripts/ci-test-cgroup.sh
       - run: cargo build --locked --release
       - run: bash scripts/test-media-services.sh target/release/restreamer-core
+        env:
+          CASTVANE_TEST_PUBLISHED_FFMPEG: '1'
       - run: bash scripts/test-minio.sh
       - run: bash scripts/test-acme.sh target/release/restreamer-core
       - run: python3 scripts/test-reverse-proxy.py target/release/restreamer-core

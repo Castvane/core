@@ -115,6 +115,8 @@ pub struct Progress {
     pub inputs: Vec<StreamProgress>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub outputs: Vec<StreamProgress>,
+    #[serde(skip_serializing_if = "super::progress_mapping::FilterMapping::is_empty")]
+    pub mapping: super::progress_mapping::FilterMapping,
 }
 
 #[derive(Clone, Default, Serialize, Deserialize)]
@@ -137,6 +139,8 @@ pub struct StreamFormat {
     pub sampling_hz: u64,
     pub layout: String,
     pub channels: u64,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub tee: Vec<TeeDestination>,
 }
 
 #[derive(Clone, Default, Serialize, Deserialize)]
@@ -150,6 +154,24 @@ pub struct StreamProgress {
     pub size_bytes: u64,
     pub extradata_size_bytes: u64,
     pub framerate: FrameRate,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub tee: Vec<TeeProgress>,
+}
+
+#[derive(Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct TeeDestination {
+    pub id: String,
+    pub format: String,
+    pub fifo_enabled: bool,
+}
+
+#[derive(Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct TeeProgress {
+    pub state: String,
+    pub fifo_state: String,
+    pub fifo_recovery_attempts_total: u64,
 }
 
 #[derive(Clone, Default, Serialize, Deserialize)]

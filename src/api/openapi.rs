@@ -365,12 +365,35 @@ fn process_paths(spec: &mut Value) {
         "drop":{"type":"integer"},"dup":{"type":"integer"},
         "inputs":{"type":"array","items":{"$ref":"#/components/schemas/ProcessStreamProgress"}},
         "outputs":{"type":"array","items":{"$ref":"#/components/schemas/ProcessStreamProgress"}},
-        "mapping":{"type":"object"}
+        "mapping":{"$ref":"#/components/schemas/ProcessStreamMapping"}
     }});
+    schemas["ProcessStreamMapping"] = json!({"type":"object","required":["graphs","mapping"],
+        "description":"Filter links and stream routes reported by compatible FFmpeg builds. Both arrays are empty when the build emits no mapping.",
+        "properties":{
+            "graphs":{"type":"array","maxItems":64,"items":{"type":"object","properties":{
+                "index":{"type":"integer"},"id":{"type":"string"},"name":{"type":"string"},
+                "filter":{"type":"string"},"dst_id":{"type":"string"},"dst_name":{"type":"string"},
+                "dst_filter":{"type":"string"},"inpad":{"type":"string"},"outpad":{"type":"string"},
+                "timebase":{"type":"string"},"type":{"type":"string"},"format":{"type":"string"},
+                "sampling":{"type":"integer"},"layout":{"type":"string"},"width":{"type":"integer"},"height":{"type":"integer"}
+            }}},
+            "mapping":{"type":"array","maxItems":64,"items":{"type":"object","properties":{
+                "input":{"type":"integer","minimum":-1},"output":{"type":"integer","minimum":-1},
+                "index":{"type":"integer","minimum":-1},"id":{"type":"string"},"name":{"type":"string"},"copy":{"type":"boolean"}
+            }}}
+        }
+    });
     schemas["ProcessStreamProgress"] = json!({"type":"object","properties":{
         "id":{"type":"string"},"address":{"type":"string"},"index":{"type":"integer"},"stream":{"type":"integer"},
         "frame":{"type":"integer"},"keyframe":{"type":"integer"},"packet":{"type":"integer"},
         "size_kb":{"type":"integer"},"extradata_size_bytes":{"type":"integer"},
+        "tee":{"type":"array","maxItems":16,"description":"Destination status when FFmpeg emits tee diagnostics.",
+            "items":{"type":"object","properties":{
+                "id":{"type":"string"},"address":{"const":"[redacted]"},"format":{"type":"string"},
+                "fifo_enabled":{"type":"boolean"},"state":{"enum":["","running","failed"]},
+                "fifo_state":{"enum":["","running","restarting","failed"]},
+                "fifo_recovery_attempts_total":{"type":"integer","minimum":0}
+            }}},
         "fps":{"type":"number"},"framerate":{"type":"object","properties":{
             "min":{"type":"number"},"max":{"type":"number"},"avg":{"type":"number"}
         }}

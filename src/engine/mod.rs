@@ -5,6 +5,7 @@ mod model;
 pub(crate) mod playout;
 mod probe;
 mod progress;
+mod progress_mapping;
 mod repository;
 mod resources;
 mod scheduler;

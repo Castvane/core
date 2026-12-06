@@ -1120,8 +1120,9 @@ async fn patched_ffmpeg_progress_updates_state_without_logging_wire_records() {
         mock(
             &fixture,
             r#"printf '%s\n' 'ffmpeg.inputs:[{"url":"rtmp://user:fixture-secret@localhost/source","index":0,"stream":0,"format":"lavfi","type":"video","codec":"rawvideo","width":64,"height":64,"pix_fmt":"yuv420p"}]' >&2
-printf '%s\n' 'ffmpeg.outputs:[{"index":0,"stream":0,"format":"null","type":"video","codec":"mpeg2video","coder":"mpeg2video","profile":4,"width":64,"height":64}]' >&2
-printf '%s\n' 'ffmpeg.progress:{"time":"0h0m0.25s","frame":3,"packet":4,"size_bytes":2048,"outputs":[{"index":0,"stream":0,"frame":3,"packet":4,"size_bytes":2048}]}' >&2
+printf '%s\n' 'ffmpeg.outputs:[{"index":0,"stream":0,"format":"null","type":"video","codec":"mpeg2video","coder":"mpeg2video","profile":4,"width":64,"height":64,"tee":[{"id":"main","address":"srt://example.test?passphrase=fixture-secret","format":"mpegts","fifo_enabled":true}]}]' >&2
+printf '%s\n' 'ffmpeg.mapping:{"graphs":[{"index":0,"graph":[{"src_id":"abc000","src_name":"Parsed_scale_0","src_filter":"scale","dst_id":"def000","dst_name":"sink","dst_filter":"buffersink","timebase":"1/25","type":"video","width":64,"height":64}]}],"mapping":[{"input":{"index":0,"stream":0},"graph":{"index":0,"id":"abc000","name":"Parsed_scale_0"},"output":null},{"input":null,"graph":{"index":0,"id":"def000","name":"sink"},"output":{"index":0,"stream":0}},{"input":null,"file":"fixture-secret","output":{"index":0,"stream":0}}]}' >&2
+printf '%s\n' 'ffmpeg.progress:{"time":"0h0m0.25s","frame":3,"packet":4,"size_bytes":2048,"outputs":[{"index":0,"stream":0,"frame":3,"packet":4,"size_bytes":2048,"tee":[{"state":"running","fifo_state":"restarting","fifo_recovery_attempts_total":3}]}]}' >&2
 echo 'ordinary FFmpeg log line' >&2
 sleep 30"#,
         );
@@ -1133,6 +1134,23 @@ sleep 30"#,
     if binary.as_str() == fixture.to_str().unwrap() {
         resolved_output = Some(dir.path().join("jsonstats.ts"));
         process["output"][0]["address"] = json!(dir.path().join("{processid}.ts"));
+    } else {
+        process["output"][0]["address"] = json!(format!(
+            "[f=mpegts:use_fifo=1]{}",
+            dir.path().join("fifo.ts").display()
+        ));
+        process["output"][0]["options"] = json!([
+            "-map",
+            "0:v",
+            "-vf",
+            "scale=48:48",
+            "-c:v",
+            "mpeg2video",
+            "-threads",
+            "1",
+            "-f",
+            "tee"
+        ]);
     }
     process["autostart"] = true.into();
     server
@@ -1146,12 +1164,42 @@ sleep 30"#,
         .await;
     let progress = &state["progress"];
     assert!(progress["time"].as_f64().unwrap() > 0.0);
+    let mapping = &progress["mapping"];
+    assert!(!mapping["mapping"].as_array().unwrap().is_empty());
+    let destinations = progress["outputs"][0]["tee"].as_array().unwrap();
+    if let Some(destination) = destinations.first() {
+        assert_eq!(destination["fifo_enabled"], true);
+        assert_eq!(destination["address"], "[redacted]");
+        assert_eq!(destination["format"], "mpegts");
+    }
     if binary.as_str() == fixture.to_str().unwrap() {
+        assert_eq!(destinations.len(), 1);
         assert_eq!(progress["inputs"][0]["codec"], "rawvideo");
         assert_eq!(progress["inputs"][0]["pix_fmt"], "yuv420p");
         assert_eq!(progress["outputs"][0]["format"], "null");
         assert_eq!(progress["outputs"][0]["profile"], 4);
         assert_eq!(progress["outputs"][0]["width"], 64);
+        assert_eq!(progress["outputs"][0]["tee"][0]["fifo_state"], "restarting");
+        assert_eq!(
+            progress["outputs"][0]["tee"][0]["fifo_recovery_attempts_total"],
+            3
+        );
+        assert_eq!(mapping["graphs"][0]["filter"], "scale");
+        assert_eq!(mapping["graphs"][0]["timebase"], "1/25");
+        assert_eq!(mapping["graphs"][0]["id"], mapping["mapping"][0]["id"]);
+        assert_eq!(mapping["graphs"][0]["dst_id"], mapping["mapping"][1]["id"]);
+        assert_eq!(mapping["mapping"][0]["input"], 0);
+        assert_eq!(mapping["mapping"][0]["output"], -1);
+        assert_eq!(mapping["mapping"][1]["output"], 0);
+        assert_eq!(mapping["mapping"][2]["index"], -1);
+    } else {
+        assert!(
+            mapping["graphs"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|edge| edge["filter"] == "scale")
+        );
     }
     assert_eq!(progress["outputs"][0]["id"], "end");
     assert_eq!(progress["inputs"][0]["id"], "source");
@@ -1167,9 +1215,13 @@ sleep 30"#,
         "source"
     );
     assert_eq!(report["history"][0]["progress"]["outputs"][0]["id"], "end");
+    assert_eq!(report["history"][0]["progress"]["mapping"], *mapping);
     let report = report.to_string();
     assert!(!report.contains("ffmpeg.inputs:"));
     assert!(!report.contains("ffmpeg.progress:"));
+    assert!(!report.contains("ffmpeg.mapping:"));
+    assert!(!report.contains("abc000"));
+    assert!(!report.contains("def000"));
     assert!(!report.contains("fixture-secret"));
     if binary.as_str() == fixture.to_str().unwrap() {
         assert!(report.contains("ordinary FFmpeg log line"));

@@ -11,12 +11,14 @@ use super::{
     Progress, Runtime,
     command::Redactor,
     model::{StreamFormat, StreamProgress},
+    progress_mapping::{FilterMapping, diagnostic_label},
     unix_now,
 };
 
 const LOG_LINE_BYTES: usize = 2048;
 const JSON_LINE_BYTES: usize = 32 * 1024;
 const STREAMS_PER_DIRECTION: usize = 32;
+const TEE_DESTINATIONS: usize = 16;
 
 pub fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     mutex
@@ -112,6 +114,17 @@ fn extended_progress(payload: &str) -> Option<Progress> {
     let mut report: JsonProgress<'_> = serde_json::from_str(payload).ok()?;
     report.inputs.truncate(STREAMS_PER_DIRECTION);
     report.outputs.truncate(STREAMS_PER_DIRECTION);
+    for stream in report.inputs.iter_mut().chain(&mut report.outputs) {
+        stream.tee.truncate(TEE_DESTINATIONS);
+        for tee in &mut stream.tee {
+            if !matches!(tee.state.as_str(), "running" | "failed") {
+                tee.state.clear();
+            }
+            if !matches!(tee.fifo_state.as_str(), "running" | "restarting" | "failed") {
+                tee.fifo_state.clear();
+            }
+        }
+    }
     let seconds = json_clock(report.time).unwrap_or_default();
     let bitrate = (report.size_bytes as f64 * 0.008) / seconds;
     let bitrate = if seconds > 0.0 && bitrate.is_finite() {
@@ -151,13 +164,19 @@ fn publish(state: &mut Runtime, heartbeat: &Mutex<Heartbeat>, mut progress: Prog
     progress.output_labels = std::mem::take(&mut state.progress.output_labels);
     progress.input_formats = std::mem::take(&mut state.progress.input_formats);
     progress.output_formats = std::mem::take(&mut state.progress.output_formats);
+    progress.mapping = std::mem::take(&mut state.progress.mapping);
     state.progress = progress;
 }
 
-fn stream_formats(payload: &str) -> Option<Vec<StreamFormat>> {
+fn stream_formats(payload: &str, redactor: &Redactor) -> Option<Vec<StreamFormat>> {
     let mut formats: Vec<StreamFormat> = serde_json::from_str(payload).ok()?;
     formats.truncate(STREAMS_PER_DIRECTION);
     for stream in &mut formats {
+        stream.tee.truncate(TEE_DESTINATIONS);
+        for destination in &mut stream.tee {
+            destination.id = diagnostic_label(&destination.id, redactor);
+            destination.format = diagnostic_label(&destination.format, redactor);
+        }
         for value in [
             &mut stream.format,
             &mut stream.kind,
@@ -195,9 +214,15 @@ pub async fn collect_logs(
             }
             return;
         }
+        if let Some(payload) = line.strip_prefix("ffmpeg.mapping:") {
+            if let Some(mapping) = FilterMapping::parse(payload, &redactor) {
+                lock(&state).progress.mapping = mapping;
+            }
+            return;
+        }
         for (prefix, input) in [("ffmpeg.inputs:", true), ("ffmpeg.outputs:", false)] {
             if let Some(payload) = line.strip_prefix(prefix) {
-                if let Some(formats) = stream_formats(payload) {
+                if let Some(formats) = stream_formats(payload, &redactor) {
                     let mut state = lock(&state);
                     let destination = if input {
                         &mut state.progress.input_formats
@@ -219,12 +244,7 @@ pub async fn collect_logs(
             }
         }
         // Raw filter arguments and HLS URLs stay out of process reports.
-        if limit == 0
-            || line.len() > LOG_LINE_BYTES
-            || ["ffmpeg.mapping:", "hls.streammap:"]
-                .iter()
-                .any(|prefix| line.starts_with(prefix))
-        {
+        if limit == 0 || line.len() > LOG_LINE_BYTES || line.starts_with("hls.streammap:") {
             return;
         }
         let line = redactor.clean(line);

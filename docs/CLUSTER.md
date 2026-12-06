@@ -96,7 +96,7 @@ For worker-local RTMP and SRT, configure reader origins under each eligible prod
 }
 ```
 
-Use static output addresses such as `{rtmp,name=news}`, `{rtmp}/news`, `{srt,name=news}`, or `{srt}/news`. A bare `{srt}` uses the output ID. Core includes the producer domain in each channel. RTMPS verifies the worker's certificate. SRT connects in caller mode with a read Stream ID. Configure the relevant raw values as `CORE_PROCESS_SECRET_WORKER4_RTMP`, `CORE_PROCESS_SECRET_WORKER4_SRT`, and `CORE_PROCESS_SECRET_WORKER4_SRT_PASSPHRASE` on consumer workers. Omit references for credentials the publisher endpoint does not require. Core resolves and encodes credentials when starting FFmpeg. Use the same values the target worker expects. Only secret names are stored in the local cluster settings. Credentials stay out of Raft and FFmpeg reports. Worker settings and environment changes take effect after restart. Each worker's FFmpeg input access policy must allow its reader URLs.
+Use static output addresses such as `{rtmp,name=news}`, `{rtmp}/news`, `{srt,name=news}`, or `{srt}/news`. A bare `{srt}` uses the output ID. Core includes the producer domain in each channel. RTMPS verifies the worker's certificate. SRT connects in caller mode with a read Stream ID. Configure the relevant raw values as `CORE_PROCESS_SECRET_WORKER4_RTMP`, `CORE_PROCESS_SECRET_WORKER4_SRT`, and `CORE_PROCESS_SECRET_WORKER4_SRT_PASSPHRASE` on consumer workers. Omit references for credentials the publisher endpoint does not require. Core encodes the transport tokens and passes the SRT passphrase as a separate FFmpeg input argument. Use the same values the target worker expects. Only secret names are stored in the local cluster settings. Credentials stay out of Raft and FFmpeg reports. Worker settings and environment changes take effect after restart. Each worker's FFmpeg input access policy must allow its reader URLs.
 
 Upgrade every cluster member before creating or editing reference configurations. Configuration requests reject missing processes or outputs, mismatched domains and dependency cycles. New members must support the feature after a reference configuration command has entered the Raft log. A downgrade requires restoring an earlier backup into an isolated cluster.
 
@@ -193,7 +193,38 @@ Writes require Raft quorum. After a write timeout, read the committed revision b
 
 Keep node clocks synchronized within one second. The worker stops before its assignment expires. The scheduler adds a three-second safety interval before changing the owner. Jobs can continue for the remainder of a valid lease during a temporary control-plane outage. Failover and relocation interrupt the stream. Media destinations have their own buffering and fencing behavior. Lease enforcement depends on timely worker scheduling and the supervisor's ability to stop the child process. Use delegated cgroups to contain descendants.
 
-Use SQLite online backup or a copy after clean shutdown. Backups contain password hashes and may contain stream credentials and private KV entries. Restore a member only to the matching node and cluster identity. Use a newly provisioned learner for a replacement with no valid peer database. Preserve every surviving database and key if quorum is permanently lost. Automated quorum reconstruction remains open.
+### Rehearse recovery
+
+Run the four-node fixture with a locked release build. To rehearse a rolling upgrade, pass the previous Castvane binary with `--upgrade-from`. Choose a binary on a supported upgrade path with the same cluster protocol.
+
+```bash
+cargo build --locked --release
+python3 scripts/test-cluster.py target/release/restreamer-core
+python3 scripts/test-cluster.py target/release/restreamer-core --upgrade-from /path/to/previous/restreamer-core
+```
+
+The fixture uses isolated listeners, generated media and per-member TLS certificates. It adds 35 ms per forwarded TCP read on voter links, severs one voter connection, and checks that a conditional write commits once. It also isolates the leader, verifies that its attempted mutation stayed outside the majority's committed state, and checks retry behavior after quorum returns. The test restores two stopped voters from separate backups and elects one of the restored voters to verify committed state. Production-network and multi-server acceptance use the [manual release checklist](RELEASE_ACCEPTANCE.md).
+
+### Recover a stopped member
+
+Keep the original cluster ID, numeric node ID, trust bundle, key, certificate and peer configuration with each member's backup. Use SQLite online backup or back up after clean shutdown. Backups contain password hashes and may contain stream credentials and private KV entries. Keep the directory private and store the hash with the backup inventory.
+
+```bash
+export CORE_DATABASE_PATH=/var/lib/castvane/core.sqlite
+umask 077
+restreamer-core backup /private/backup/member-2.sqlite > /private/backup/member-2.sha256
+```
+
+For planned work, keep a quorum of the other voters online. Stop the member before restoring it, preserve its original database and all SQLite sidecars in a separate directory, and use an empty destination. Recover each member from its own backup.
+
+```bash
+restreamer-core restore /private/backup/member-2.sqlite --sha256 "$(cat /private/backup/member-2.sha256)"
+restreamer-core database-check
+```
+
+Restart with the matching cluster configuration. From the leader, check `GET /api/v3/cluster/healthy`, `GET /api/v3/cluster/node`, and the committed revisions of known jobs or KV entries. Verify the recovered worker's process state before changing assignments. If a timeout left a write uncertain, read the current revision and use a conditional retry. An unsuccessful request can become committed after quorum returns.
+
+Restore refuses to overwrite a database or publish data with an incorrect checksum. Startup rejects a database that belongs to a different cluster or node. Use a newly provisioned learner for a replacement with no valid peer backup. Preserve all surviving databases and keys if quorum is permanently lost. Automated quorum reconstruction remains open. For a downgrade across a new Raft command or distributed schema, restore matching pre-upgrade backups into an isolated cluster. Starting old binaries against live upgraded state is outside the rollback procedure.
 
 Cluster-managed identities replicate their hashes and policies. Receivers on followers and learners consult a quorum-backed read fence and deny an identity request while their applied index is behind. Tokens, signing keys and bootstrap administrators are node-local. The separate cluster CA and node keys authenticate internal RPC.
 

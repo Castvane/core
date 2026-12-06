@@ -115,6 +115,10 @@ class Link:
         self.up = threading.Event()
         self.up.set()
         self.closed = threading.Event()
+        self.delay = 0.0
+        self.cut_next = threading.Event()
+        self.cut_observed = threading.Event()
+        self.cut_lock = threading.Lock()
         self.listener = socket.socket()
         self.listener.bind(("127.0.0.1", 0))
         self.listener.listen(16)
@@ -145,6 +149,13 @@ class Link:
                     for origin in readable:
                         data = origin.recv(65536)
                         if not data:
+                            return
+                        with self.cut_lock:
+                            if self.cut_next.is_set():
+                                self.cut_next.clear()
+                                self.cut_observed.set()
+                                return
+                        if self.delay and self.closed.wait(self.delay):
                             return
                         sides[origin].sendall(data)
         except OSError:
@@ -547,6 +558,70 @@ def verify_zone_routing(leader, fixture):
                "zone test lease was not cleared")
     leader.call("DELETE", f"/process/{job}")
     print("Process zones constrained assignments and relocation; placement.zone took precedence.", flush=True)
+
+
+def verify_impaired_write(leader, links):
+    voters = {1, 2, 3}
+    delayed = [link for (source, destination), link in links.items()
+               if source != destination and source in voters and destination in voters]
+    target = next(node for node in sorted(voters) if node != leader.id)
+    interrupted = links[leader.id, target]
+    for link in delayed:
+        link.delay = 0.035
+    try:
+        interrupted.cut_next.set()
+        path = "/db/kv/interrupted-write"
+        committed = leader.call("PUT", path, {"value": "committed", "expected": 0})
+        assert interrupted.cut_observed.wait(3), "fault fixture did not interrupt a voter connection"
+        assert leader.call("GET", path)["revision"] == committed["revision"]
+        leader.call("PUT", path, {"value": "duplicate", "expected": 0}, expected=409)
+        assert leader.call("GET", path)["value"] == "committed"
+    finally:
+        interrupted.cut_next.clear()
+        for link in delayed:
+            link.delay = 0
+    print("A quorum committed exactly one CAS through delayed voter links and a severed connection.", flush=True)
+
+
+def restore_stopped_member(binary, node):
+    assert node.process.poll() is not None
+    database = node.directory / "core.sqlite"
+    archive = node.directory / "member-backup.sqlite"
+    retired = node.directory / "retired-data"
+    retired.mkdir()
+    environment = {**os.environ, "CORE_DATABASE_PATH": str(database)}
+    checksum = subprocess.check_output([binary, "backup", archive], env=environment, text=True).strip()
+    command = [binary, "restore", archive, "--sha256"]
+    rejected = subprocess.run([*command, checksum], env=environment,
+                              capture_output=True, timeout=10)
+    assert rejected.returncode != 0 and database.is_file(), "restore accepted an existing member database"
+    for suffix in ("", "-wal", "-shm", "-journal"):
+        file = node.directory / (database.name + suffix)
+        if file.exists():
+            file.rename(retired / file.name)
+    rejected = subprocess.run([*command, ("0" if checksum[0] != "0" else "1") + checksum[1:]],
+                              env=environment, capture_output=True, timeout=10)
+    assert rejected.returncode != 0 and b"SHA-256" in rejected.stderr and not database.exists()
+    subprocess.run([*command, checksum], env=environment, check=True, timeout=10)
+    return archive, checksum
+
+
+def verify_wrong_member_restore(binary, archived, node):
+    archive, checksum = archived
+    environment = {
+        **os.environ,
+        "CORE_DATABASE_PATH": str(node.directory / "wrong-identity.sqlite"),
+        "CORE_BIND_ADDR": "127.0.0.1:0",
+        "CORE_STORAGE_DISK_DIR": str(node.directory / "media"),
+        "CORE_API_AUTH_PASSWORD": PASSWORD,
+        "CORE_CLUSTER_ENABLE": "true",
+        "CORE_CLUSTER_CONFIG": str(node.options),
+        "CORE_HOST_AUTO": "false",
+    }
+    subprocess.run([binary, "restore", archive, "--sha256", checksum], env=environment,
+                   check=True, timeout=10)
+    rejected = subprocess.run([binary], env=environment, capture_output=True, timeout=10)
+    assert rejected.returncode != 0 and b"database belongs to another cluster node" in rejected.stderr
 
 
 def verify_placement_groups(leader, fixture, link_to_worker):
@@ -1003,6 +1078,7 @@ def exercise(binary, root, origins, certificate, upgrade_from=None, go_reference
         for idx in range(72):
             leader_node.call("PUT", f"/db/kv/checkpoint-{idx}", {"value": idx, "expected": 0})
         print(f"72 durable writes plus CAS and lock checks {time.monotonic() - started:.3f}s", flush=True)
+        verify_impaired_write(leader_node, links)
         eventually(lambda: leader_node.call("GET", "/snapshot")["snapshot_index"], "snapshot did not compact log")
 
         rule = {"domain": "$none", "types": ["api"], "resource": "/api/v3/config", "actions": ["read"]}
@@ -1298,6 +1374,7 @@ def exercise(binary, root, origins, certificate, upgrade_from=None, go_reference
                                                if peer.id != isolated.id and peer.leader()), None),
                                  "majority did not elect a successor during network partition")
         leader_node.call("PUT", "/db/kv/majority", {"value": "still authoritative"})
+        leader_node.call("GET", "/db/kv/isolated", expected=404)
         for link in partition:
             link.up.set()
         print(f"partition and majority write {time.monotonic() - start_partition:.3f}s", flush=True)
@@ -1311,24 +1388,28 @@ def exercise(binary, root, origins, certificate, upgrade_from=None, go_reference
 
         remaining_voter = next(node for node in (1, 3) if node != replacement_leader.id)
         cohort[remaining_voter].stop(crash=True)
-        replacement_leader.call("PUT", "/db/kv/blocked", {"value": True}, expected=503)
+        replacement_leader.call("PUT", "/db/kv/blocked", {"value": True, "expected": 0}, expected=503)
         assert replacement_leader.call("PUT", "/tls/reload") == "OK"
         replay = cohort[remaining_voter]
-        state_dir = replay.directory
-        database = state_dir / "core.sqlite"
-        archive = state_dir / "member-backup.sqlite"
-        retired = state_dir / "retired-data"
-        retired.mkdir()
-        environment = {**os.environ, "CORE_DATABASE_PATH": str(database)}
-        checksum = subprocess.check_output([binary, "backup", archive], env=environment, text=True).strip()
-        for suffix in ("", "-wal", "-shm", "-journal"):
-            file = state_dir / (database.name + suffix)
-            if file.exists():
-                file.rename(retired / file.name)
-        subprocess.run([binary, "restore", archive, "--sha256", checksum], env=environment, check=True)
+        archive = restore_stopped_member(binary, replay)
+        verify_wrong_member_restore(binary, archive, cohort[2])
+        restore_stopped_member(binary, cohort[2])
         replay.start()
         recovered = eventually(leader, "restarted voter did not restore quorum")
         assert recovered.call("GET", "/db/kv/checkpoint-71")["value"] == 71
+        assert recovered.call("GET", "/db/kv/majority")["value"] == "still authoritative"
+        retry_status, _ = recovered.request("PUT", "/api/v3/cluster/db/kv/blocked",
+                                            {"value": True, "expected": 0})
+        assert retry_status in (200, 409)
+        assert recovered.call("GET", "/db/kv/blocked")["value"] is True
+        cohort[2].start()
+        recovered.call("PUT", "/transfer/2")
+        restored_leader = eventually(lambda: cohort[2] if cohort[2].leader() else None,
+                                     "second restored voter could not become leader")
+        assert restored_leader.call("GET", "/db/kv/interrupted-write")["value"] == "committed"
+        restored_leader.call("GET", "/db/kv/isolated", expected=404)
+        restored_leader.call("PUT", f"/transfer/{recovered.id}")
+        eventually(recovered.leader, "could not return leadership after validating the second restored voter")
         eventually(lambda: media_running(recovered, 4), "worker did not resume after quorum recovery")
         recovered.call("PUT", "/leave", {"id": "4"}, expected=409)
         recovered.call("PUT", "/node/4/state", {"state": "maintenance"})
@@ -1338,7 +1419,7 @@ def exercise(binary, root, origins, certificate, upgrade_from=None, go_reference
         eventually(lambda: recovered.call("GET", "/process/video/state")["assignment"] is None,
                    "process assignment was not released")
         recovered.call("DELETE", "/process/video")
-        print("Quorum loss, restored voting state, and lease cleanup passed.", flush=True)
+        print("Quorum loss, restoration of two voter databases, and lease cleanup passed.", flush=True)
 
         recovered.call("PUT", "/leave", {"id": "999"}, expected=404)
         recovered.call("PUT", "/leave", {"id": "1" * 1024}, expected=413)

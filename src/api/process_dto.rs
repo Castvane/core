@@ -327,8 +327,27 @@ fn progress_mapping(progress: &Progress) -> Value {
 }
 
 fn progress(progress: &Progress) -> Value {
+    let input = |index,
+                 id: &str,
+                 address: &str,
+                 stream: &engine::StreamProgress,
+                 format: &engine::StreamFormat| {
+        let mut item = progress_stream(index, id, address, stream, format);
+        if let Some(report) = progress.avstream.get(&index) {
+            let (track, aqueue) = report.track(&format.kind);
+            let mut avstream = json!(track);
+            avstream["aqueue"] = json!(aqueue);
+            avstream["looping"] = json!(report.looping);
+            avstream["looping_runtime"] = json!(report.looping_runtime);
+            avstream["duplicating"] = json!(report.duplicating);
+            avstream["gop"] = json!(report.gop);
+            avstream["mode"] = json!(report.mode);
+            item["avstream"] = avstream;
+        }
+        item
+    };
     json!({
-        "started":progress.started, "inputs":progress_io(&progress.input_labels,&progress.inputs,&progress.input_formats,progress_stream),"outputs":progress_io(&progress.output_labels,&progress.outputs,&progress.output_formats,progress_stream),"mapping":progress_mapping(progress),
+        "started":progress.started, "inputs":progress_io(&progress.input_labels,&progress.inputs,&progress.input_formats,input),"outputs":progress_io(&progress.output_labels,&progress.outputs,&progress.output_formats,progress_stream),"mapping":progress_mapping(progress),
         "frame":progress.frame,"packet":progress.packet,"fps":progress.fps,"q":progress.quality,
         "size_kb":progress.bytes / 1024,"time":progress.seconds,"bitrate_kbit":progress.bitrate,
         "speed":progress.speed,"drop":progress.drop,"dup":progress.dup
@@ -351,14 +370,20 @@ pub(super) fn event_progress(progress: &Progress) -> Value {
             )
         };
         (!labels.is_empty()).then(|| {
-            progress_io(labels, streams, formats, |_, id, _, stream, format| {
+            progress_io(labels, streams, formats, |index, id, _, stream, format| {
                 let mut item = json!({
                     "id":id,"iomap":[],"type":format.kind,
                     "bitrate":format.bitrate_kbps,"fps":stream.framerate.avg
                 });
                 if input {
-                    item["avstream"] =
-                        json!({"enabled":false,"looping":false,"enc":0,"drop":0,"dup":0,"time":0});
+                    item["avstream"] = match progress.avstream.get(&index) {
+                        Some(report) => {
+                            let (track, _) = report.track(&format.kind);
+                            json!({"enabled":true,"looping":report.looping,"enc":track.enc,
+                                "drop":track.drop,"dup":track.dup,"time":track.input.time})
+                        }
+                        None => json!({"enabled":false,"looping":false,"enc":0,"drop":0,"dup":0,"time":0}),
+                    };
                 } else {
                     item["q"] = json!(progress.quality);
                 }

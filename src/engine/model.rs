@@ -115,6 +115,8 @@ pub struct Progress {
     pub inputs: Vec<StreamProgress>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub outputs: Vec<StreamProgress>,
+    #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub avstream: std::collections::BTreeMap<usize, super::progress_avstream::AvStream>,
     #[serde(skip_serializing_if = "super::progress_mapping::FilterMapping::is_empty")]
     pub mapping: super::progress_mapping::FilterMapping,
 }

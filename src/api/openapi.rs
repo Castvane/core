@@ -387,7 +387,9 @@ fn process_paths(spec: &mut Value) {
         "id":{"type":"string"},"address":{"type":"string"},"index":{"type":"integer"},"stream":{"type":"integer"},
         "frame":{"type":"integer"},"keyframe":{"type":"integer"},"packet":{"type":"integer"},
         "size_kb":{"type":"integer"},"extradata_size_bytes":{"type":"integer"},
-        "tee":{"type":"array","maxItems":16,"description":"Destination status when FFmpeg emits tee diagnostics.",
+        "avstream":{"anyOf":[{"$ref":"#/components/schemas/AVStreamDiagnostics"},{"type":"null"}],
+            "description":"Input diagnostics when FFmpeg emits a matching AVstream record."},
+        "tee":{"type":"array","maxItems":16,"description":"Last destination status reported by FFmpeg during this run.",
             "items":{"type":"object","properties":{
                 "id":{"type":"string"},"address":{"const":"[redacted]"},"format":{"type":"string"},
                 "fifo_enabled":{"type":"boolean"},"state":{"enum":["","running","failed"]},
@@ -397,6 +399,21 @@ fn process_paths(spec: &mut Value) {
         "fps":{"type":"number"},"framerate":{"type":"object","properties":{
             "min":{"type":"number"},"max":{"type":"number"},"avg":{"type":"number"}
         }}
+    }});
+    schemas["AVStreamDiagnostics"] = json!({"type":"object","properties":{
+        "input":{"$ref":"#/components/schemas/AVStreamIO"},"output":{"$ref":"#/components/schemas/AVStreamIO"},
+        "queue":{"type":"integer","minimum":0},"aqueue":{"type":"integer","minimum":0},
+        "dup":{"type":"integer","minimum":0},"drop":{"type":"integer","minimum":0},"enc":{"type":"integer","minimum":0},
+        "looping":{"type":"boolean"},"looping_runtime":{"type":"integer","minimum":0},
+        "duplicating":{"type":"boolean"},"gop":{"type":"string"},"mode":{"type":"string"},
+        "codec":{"type":"string"},"profile":{"type":"integer"},"level":{"type":"integer"},
+        "pix_fmt":{"type":"string"},"width":{"type":"integer","minimum":0},"height":{"type":"integer","minimum":0},
+        "sample_fmt":{"type":"string"},"sampling_hz":{"type":"integer","minimum":0},
+        "layout":{"type":"string"},"channels":{"type":"integer","minimum":0}
+    }});
+    schemas["AVStreamIO"] = json!({"type":"object","properties":{
+        "state":{"enum":["","idle","running"]},"packet":{"type":"integer","minimum":0},
+        "time":{"type":"integer","minimum":0},"size_kb":{"type":"integer","minimum":0}
     }});
     schemas["ProcessReport"] = json!({"type":"object","required":["history"],"properties":{
         "history":{"type":"array","items":{"type":"object"}}

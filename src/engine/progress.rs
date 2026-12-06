@@ -165,6 +165,23 @@ fn publish(state: &mut Runtime, heartbeat: &Mutex<Heartbeat>, mut progress: Prog
     progress.input_formats = std::mem::take(&mut state.progress.input_formats);
     progress.output_formats = std::mem::take(&mut state.progress.output_formats);
     progress.mapping = std::mem::take(&mut state.progress.mapping);
+    progress.avstream = std::mem::take(&mut state.progress.avstream);
+    for output in progress
+        .outputs
+        .iter_mut()
+        .filter(|output| output.tee.is_empty())
+    {
+        // The trailer can omit tee state after closing the destinations.
+        // Keep the last sample with the same stream identity for the run report.
+        if let Some(previous) = state
+            .progress
+            .outputs
+            .iter_mut()
+            .find(|previous| (previous.index, previous.stream) == (output.index, output.stream))
+        {
+            output.tee = std::mem::take(&mut previous.tee);
+        }
+    }
     state.progress = progress;
 }
 
@@ -204,10 +221,28 @@ pub async fn collect_logs(
     state: Arc<Mutex<Runtime>>,
     heartbeat: Arc<Mutex<Heartbeat>>,
     redactor: Arc<Redactor>,
+    inputs: Vec<String>,
     patterns: Vec<Regex>,
     limit: usize,
 ) {
     lines(stderr, JSON_LINE_BYTES, |line| {
+        if let Some(payload) = line
+            .strip_prefix("[info] ")
+            .unwrap_or(line)
+            .strip_prefix("avstream.progress:")
+        {
+            if let Some((id, report)) =
+                super::progress_avstream::AvStream::parse(payload, &redactor)
+            {
+                let mut state = lock(&state);
+                for (index, input) in inputs.iter().take(STREAMS_PER_DIRECTION).enumerate() {
+                    if input == &id {
+                        state.progress.avstream.insert(index, report.clone());
+                    }
+                }
+            }
+            return;
+        }
         if let Some(payload) = line.strip_prefix("ffmpeg.progress:") {
             if let Some(progress) = extended_progress(payload) {
                 publish(&mut lock(&state), &heartbeat, progress);

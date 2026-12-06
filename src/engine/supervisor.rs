@@ -369,6 +369,11 @@ impl Supervisor {
             state.clone(),
             heartbeat.clone(),
             Arc::new(command.redactor),
+            command
+                .inputs
+                .into_iter()
+                .map(|input| input.address)
+                .collect(),
             patterns,
             options.log_lines,
         ));

@@ -1122,7 +1122,10 @@ async fn patched_ffmpeg_progress_updates_state_without_logging_wire_records() {
             r#"printf '%s\n' 'ffmpeg.inputs:[{"url":"rtmp://user:fixture-secret@localhost/source","index":0,"stream":0,"format":"lavfi","type":"video","codec":"rawvideo","width":64,"height":64,"pix_fmt":"yuv420p"}]' >&2
 printf '%s\n' 'ffmpeg.outputs:[{"index":0,"stream":0,"format":"null","type":"video","codec":"mpeg2video","coder":"mpeg2video","profile":4,"width":64,"height":64,"tee":[{"id":"main","address":"srt://example.test?passphrase=fixture-secret","format":"mpegts","fifo_enabled":true}]}]' >&2
 printf '%s\n' 'ffmpeg.mapping:{"graphs":[{"index":0,"graph":[{"src_id":"abc000","src_name":"Parsed_scale_0","src_filter":"scale","dst_id":"def000","dst_name":"sink","dst_filter":"buffersink","timebase":"1/25","type":"video","width":64,"height":64}]}],"mapping":[{"input":{"index":0,"stream":0},"graph":{"index":0,"id":"abc000","name":"Parsed_scale_0"},"output":null},{"input":null,"graph":{"index":0,"id":"def000","name":"sink"},"output":{"index":0,"stream":0}},{"input":null,"file":"fixture-secret","output":{"index":0,"stream":0}}]}' >&2
+printf '%s\n' '[info] avstream.progress:{"id":"testsrc2=size=64x64:rate=12","url":"https://example.test/fixture-secret","debug":{"token":"fixture-secret"},"swap":{"lasterror":"fixture-secret"},"mode":"live","gop":"key","looping":true,"looping_runtime":7,"queue":15,"video":{"queue":9,"enc":3,"codec":"mpeg2video","width":64,"input":{"state":"running","packet":4,"time":12,"size_kb":3},"output":{"state":"idle","packet":3,"time":10,"size_kb":2}}}' >&2
+printf '%s\n' 'avstream.progress:{"id":"https://example.test/unmatched-secret","queue":777}' >&2
 printf '%s\n' 'ffmpeg.progress:{"time":"0h0m0.25s","frame":3,"packet":4,"size_bytes":2048,"outputs":[{"index":0,"stream":0,"frame":3,"packet":4,"size_bytes":2048,"tee":[{"state":"running","fifo_state":"restarting","fifo_recovery_attempts_total":3}]}]}' >&2
+printf '%s\n' 'ffmpeg.progress:{"time":"0h0m0.50s","frame":6,"packet":8,"size_bytes":4096,"outputs":[{"index":0,"stream":0,"frame":6,"packet":8,"size_bytes":4096}]}' >&2
 echo 'ordinary FFmpeg log line' >&2
 sleep 30"#,
         );
@@ -1136,8 +1139,9 @@ sleep 30"#,
         process["output"][0]["address"] = json!(dir.path().join("{processid}.ts"));
     } else {
         process["output"][0]["address"] = json!(format!(
-            "[f=mpegts:use_fifo=1]{}",
-            dir.path().join("fifo.ts").display()
+            "[f=mpegts:use_fifo=1]{}|[f=mpegts]{}",
+            dir.path().join("fifo.ts").display(),
+            dir.path().join("direct.ts").display()
         ));
         process["output"][0]["options"] = json!([
             "-map",
@@ -1158,8 +1162,10 @@ sleep 30"#,
         .await;
     let state = server
         .wait_state("jsonstats", |state| {
-            state["progress"]["started"] == true
-                && state["progress"]["packet"].as_u64().unwrap_or_default() > 0
+            let progress = &state["progress"];
+            progress["started"] == true
+                && progress["packet"].as_u64().unwrap_or_default() >= 8
+                && progress["outputs"][0]["tee"][0]["fifo_state"].is_string()
         })
         .await;
     let progress = &state["progress"];
@@ -1192,7 +1198,25 @@ sleep 30"#,
         assert_eq!(mapping["mapping"][0]["output"], -1);
         assert_eq!(mapping["mapping"][1]["output"], 0);
         assert_eq!(mapping["mapping"][2]["index"], -1);
+        let avstream = &progress["inputs"][0]["avstream"];
+        assert_eq!(avstream["queue"], 9);
+        assert_eq!(avstream["enc"], 3);
+        assert_eq!(
+            avstream["input"],
+            json!({"state":"running","packet":4,"time":12,"size_kb":3})
+        );
+        assert_eq!(avstream["output"]["state"], "idle");
+        assert_eq!(avstream["codec"], "mpeg2video");
+        assert_eq!(avstream["looping_runtime"], 7);
+        assert_eq!(avstream["mode"], "live");
+        assert_eq!(avstream["gop"], "key");
+        assert!(avstream.get("debug").is_none());
+        assert!(avstream.get("swap").is_none());
     } else {
+        assert_eq!(destinations.len(), 2);
+        assert_eq!(destinations[0]["fifo_state"], "running");
+        assert_eq!(destinations[1]["fifo_enabled"], false);
+        assert_eq!(destinations[1]["state"], "running");
         assert!(
             mapping["graphs"]
                 .as_array()
@@ -1201,6 +1225,7 @@ sleep 30"#,
                 .any(|edge| edge["filter"] == "scale")
         );
     }
+    assert!(progress["outputs"][0]["avstream"].is_null());
     assert_eq!(progress["outputs"][0]["id"], "end");
     assert_eq!(progress["inputs"][0]["id"], "source");
     if let Some(resolved_output) = resolved_output {
@@ -1216,10 +1241,20 @@ sleep 30"#,
     );
     assert_eq!(report["history"][0]["progress"]["outputs"][0]["id"], "end");
     assert_eq!(report["history"][0]["progress"]["mapping"], *mapping);
+    assert_eq!(
+        report["history"][0]["progress"]["outputs"][0]["tee"],
+        progress["outputs"][0]["tee"]
+    );
+    assert_eq!(
+        report["history"][0]["progress"]["inputs"][0]["avstream"],
+        progress["inputs"][0]["avstream"]
+    );
     let report = report.to_string();
     assert!(!report.contains("ffmpeg.inputs:"));
     assert!(!report.contains("ffmpeg.progress:"));
     assert!(!report.contains("ffmpeg.mapping:"));
+    assert!(!report.contains("avstream.progress:"));
+    assert!(!report.contains("unmatched-secret"));
     assert!(!report.contains("abc000"));
     assert!(!report.contains("def000"));
     assert!(!report.contains("fixture-secret"));

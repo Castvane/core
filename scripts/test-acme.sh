@@ -116,8 +116,9 @@ import sys
 import time
 
 transaction = 0xCA57
+name = b"\x08castvane\x04test\x00"
 query = struct.pack("!6H", transaction, 0x0100, 1, 0, 0, 0)
-query += b"\x08castvane\x04test\x00" + struct.pack("!2H", 1, 1)
+query += name + struct.pack("!2H", 1, 1)
 with socket.socket(type=socket.SOCK_DGRAM) as dns:
     dns.settimeout(0.2)
     dns.connect(("127.0.0.1", int(sys.argv[1])))
@@ -130,10 +131,18 @@ with socket.socket(type=socket.SOCK_DGRAM) as dns:
             time.sleep(0.1)
             continue
         if len(response) >= 12:
-            reply, flags, _, answers, _, _ = struct.unpack_from("!6H", response)
-            if reply == transaction and flags & 0x800F == 0x8000 and answers:
-                if response.endswith(socket.inet_aton("127.0.0.1")):
-                    sys.exit(0)
+            reply, flags, questions, answers, _, _ = struct.unpack_from("!6H", response)
+            if reply == transaction and flags & 0x800F == 0x8000 and questions == 1 and answers:
+                # The answer precedes Pebble's SOA authority record. DNS permits
+                # either a full name or a pointer to the name in the question.
+                for owner in (name, b"\xc0\x0c"):
+                    start = len(query)
+                    if response[start:].startswith(owner):
+                        record = response[start + len(owner):][:14]
+                        if len(record) == 14:
+                            kind, klass, _, size, address = struct.unpack("!HHIH4s", record)
+                            if (kind, klass, size, address) == (1, 1, 4, socket.inet_aton("127.0.0.1")):
+                                sys.exit(0)
         time.sleep(0.1)
 sys.exit("Pebble challenge DNS did not return its loopback A record")
 PY

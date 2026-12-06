@@ -148,14 +148,14 @@ class Link:
                     readable, _, _ = select.select(list(sides), [], [], 0.1)
                     for origin in readable:
                         data = origin.recv(65536)
-                        if not data:
+                        if not data or not self.up.is_set():
                             return
                         with self.cut_lock:
                             if self.cut_next.is_set():
                                 self.cut_next.clear()
                                 self.cut_observed.set()
                                 return
-                        if self.delay and self.closed.wait(self.delay):
+                        if (self.delay and self.closed.wait(self.delay)) or not self.up.is_set():
                             return
                         sides[origin].sendall(data)
         except OSError:
@@ -1369,11 +1369,13 @@ def exercise(binary, root, origins, certificate, upgrade_from=None, go_reference
         start_partition = time.monotonic()
         for link in partition:
             link.up.clear()
-        isolated.call("PUT", "/db/kv/isolated", {"value": True}, expected=503)
         leader_node = eventually(lambda: next((peer for peer in cohort.values()
                                                if peer.id != isolated.id and peer.leader()), None),
                                  "majority did not elect a successor during network partition")
         leader_node.call("PUT", "/db/kv/majority", {"value": "still authoritative"})
+        # Submit after the successor commits. A 503 just as the links are cut
+        # is ambiguous: an in-flight append may already have reached a voter.
+        isolated.call("PUT", "/db/kv/isolated", {"value": True}, expected=503)
         leader_node.call("GET", "/db/kv/isolated", expected=404)
         for link in partition:
             link.up.set()
